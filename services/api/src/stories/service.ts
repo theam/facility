@@ -1939,11 +1939,11 @@ export class StoryWorkspaceService {
     orgId: string,
     projectId: string,
     storyId: string,
-    options: { limit?: number; before?: { at: Date; id: string } } = {},
+    options: { limit?: number; before?: { at: string; id: string } } = {},
   ) {
     await scopedStory(this.db, orgId, projectId, storyId);
     const limit = Math.min(50, Math.max(1, options.limit ?? 10));
-    const at = options.before?.at.toISOString();
+    const at = options.before?.at;
     const cursor = options.before
       ? sql`and (occurred_at < ${at}::timestamptz or (occurred_at = ${at}::timestamptz and id < ${options.before.id}))`
       : sql``;
@@ -1978,7 +1978,11 @@ export class StoryWorkspaceService {
           from attention_items
          where org_id = ${orgId} and project_id = ${projectId} and story_id = ${storyId}
       )
-      select id, source, type, turn_id, data, occurred_at, observed_at
+      select id, source, type, turn_id, data, occurred_at, observed_at,
+             -- Postgres keeps microseconds and a JavaScript Date keeps milliseconds,
+             -- so the cursor carries the exact stored time as text (exact for
+             -- finite times in years 1 to 9999 AD, which is what the writers produce).
+             to_char(occurred_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_at
         from entries
        where true ${cursor}
        order by occurred_at desc, id desc
@@ -2019,11 +2023,11 @@ export class StoryWorkspaceService {
       }
       return { ...base, data: row.data };
     });
-    const edge = entries.at(-1);
+    const edge = rows[entries.length - 1];
     return {
       entries,
       hasMore,
-      nextCursor: hasMore && edge ? { at: edge.occurredAt, id: edge.id } : null,
+      nextCursor: hasMore && edge ? { at: edge.cursor_at, id: edge.id } : null,
     };
   }
 
@@ -2732,6 +2736,7 @@ type TimelineRow = {
   data: Record<string, unknown>;
   occurred_at: string | Date;
   observed_at: string | Date;
+  cursor_at: string;
 };
 
 function isString(value: unknown): value is string {
