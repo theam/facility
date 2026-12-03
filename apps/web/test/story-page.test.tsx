@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
+
+import { PassThrough } from "node:stream";
 import type { StoryPlan, StoryWorkflowStatus } from "@facility/sdk";
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderToPipeableStream } from "react-dom/server.node";
 import { describe, expect, it, vi } from "vitest";
 import StoryPage from "../app/(app)/projects/[projectId]/stories/[number]/page";
 import type {
@@ -28,6 +30,8 @@ const mocks = vi.hoisted(() => ({
   requestedMessage: undefined as string | undefined,
   workflowError: false,
   reviewCycle: undefined as StoryWorkflowStatus["reviewCycle"],
+  environmentGate: null as Promise<void> | null,
+  storyMissing: false,
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh() {} }),
@@ -45,7 +49,13 @@ vi.mock("../lib/api", async () => {
   return {
     ...actual,
     api: {
-      workspaceStory: async () => record("story", { ok: true, data: mocks.bundle }),
+      workspaceStory: async () =>
+        record(
+          "story",
+          mocks.storyMissing
+            ? { ok: false, status: 404, offline: false, message: "Story not found" }
+            : { ok: true, data: mocks.bundle },
+        ),
       workspaceStoryConversation: async (
         _project: string,
         _story: string,
@@ -62,8 +72,11 @@ vi.mock("../lib/api", async () => {
             ? { ok: true, data: mocks.linkedPlan }
             : { ok: false, status: 404, message: "Plan not found" },
         ),
-      workspaceStoryEnvironment: async () =>
-        record("environment", { ok: true, data: mocks.environment }),
+      workspaceStoryEnvironment: async () => {
+        const result = record("environment", { ok: true, data: mocks.environment });
+        await mocks.environmentGate;
+        return result;
+      },
       workspaceStoryConsultations: async () =>
         record("consultations", { ok: true, data: { items: [], total: 0, limit: 10, offset: 0 } }),
       storyWorkflow: async () =>
@@ -142,6 +155,8 @@ function setUp(permissions: string[] = []) {
   mocks.calls.length = 0;
   mocks.workflowError = false;
   mocks.reviewCycle = undefined;
+  mocks.environmentGate = null;
+  mocks.storyMissing = false;
   mocks.permissions = permissions;
   mocks.bundle = {
     story: {
@@ -300,19 +315,113 @@ function setUp(permissions: string[] = []) {
   };
 }
 
-async function render(search: Record<string, string | string[]> = {}) {
-  const html = renderToStaticMarkup(
-    await StoryPage({
-      params: Promise.resolve({ projectId: "project", number: "story" }),
-      searchParams: Promise.resolve(search),
-    }),
+/**
+ * Streams the route the way Next serves it. "all" writes the page once every
+ * read has settled; "shell" writes as soon as the first shell is ready, so a
+ * test can look at what a reader sees while slower reads are still pending.
+ */
+function stream(search: Record<string, string | string[]>, writeOn: "shell" | "all") {
+  const sink = new PassThrough();
+  sink.setEncoding("utf8");
+  const chunks: string[] = [];
+  sink.on("data", (chunk: string) => chunks.push(chunk));
+  const ended = new Promise<void>((resolve) => sink.on("end", () => resolve()));
+  let fail: (error: unknown) => void = () => {};
+  const failed = new Promise<never>((_, reject) => {
+    fail = reject;
+  });
+  failed.catch(() => {});
+  let settleShell: (outcome: "ready" | Error) => void = () => {};
+  const shell = new Promise<"ready" | Error>((resolve) => {
+    settleShell = resolve;
+  });
+  const rendering = renderToPipeableStream(
+    <StoryPage
+      params={Promise.resolve({ projectId: "project", number: "story" })}
+      searchParams={Promise.resolve(search)}
+    />,
+    {
+      onShellReady() {
+        settleShell("ready");
+        if (writeOn === "shell") rendering.pipe(sink);
+      },
+      onAllReady() {
+        if (writeOn === "all") rendering.pipe(sink);
+      },
+      onShellError(error) {
+        settleShell(error instanceof Error ? error : new Error(String(error)));
+        fail(error);
+      },
+      onError: fail,
+    },
   );
+  return {
+    shell,
+    text: () => chunks.join(""),
+    finished: () => Promise.race([ended, failed]),
+    abort: () => rendering.abort(),
+  };
+}
+
+function parse(html: string) {
   const root = document.createElement("div");
   root.innerHTML = html;
-  return { html, root };
+  return root;
+}
+
+async function render(search: Record<string, string | string[]> = {}) {
+  const page = stream(search, "all");
+  await page.finished();
+  const html = page.text();
+  return { html, root: parse(html) };
+}
+
+async function within(condition: () => boolean, ms: number) {
+  const deadline = Date.now() + ms;
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return condition();
 }
 
 describe("story overview integration", () => {
+  it("shows the story heading and phase while the environment read is still pending", async () => {
+    setUp(["workspaces:execute"]);
+    let release = () => {};
+    mocks.environmentGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const page = stream({}, "shell");
+    try {
+      const headed = await within(() => page.text().includes("</h1>"), 2000);
+      expect(mocks.calls).toContain("environment");
+      expect(headed, "the story heading waited for the held environment read").toBe(true);
+      const shell = parse(page.text());
+      expect(shell.querySelector("h1")?.textContent).toBe("Example story");
+      expect(shell.querySelector("header")?.textContent).toContain("In review");
+      expect(shell.querySelector('[role="status"]')?.textContent).toContain(
+        "Loading story details",
+      );
+      expect(shell.querySelector("#conversation")).toBeNull();
+    } finally {
+      release();
+    }
+    await page.finished();
+    const done = parse(page.text());
+    expect(done.querySelector("#conversation")).not.toBeNull();
+    expect(mocks.calls.filter((call) => call === "environment")).toHaveLength(1);
+  });
+
+  it("fails a missing story before any of the page streams, so it keeps its 404", async () => {
+    setUp(["workspaces:execute"]);
+    mocks.storyMissing = true;
+    const page = stream({}, "shell");
+    const shell = await page.shell;
+    expect(shell).toBeInstanceOf(Error);
+    expect((shell as Error).message).toBe("not found");
+    expect(page.text()).toBe("");
+  });
+
   it.each([
     "correction",
     "human_review",
