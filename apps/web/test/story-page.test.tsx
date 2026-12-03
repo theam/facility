@@ -434,7 +434,7 @@ describe("story overview integration", () => {
     expect(parse(page.text()).textContent).toContain("Dismiss");
   });
 
-  it("fails a missing story before any of the page streams, so it keeps its 404", async () => {
+  it("throws notFound for a missing story before the first shell streams", async () => {
     setUp(["workspaces:execute"]);
     mocks.storyMissing = true;
     const page = stream({}, "shell");
