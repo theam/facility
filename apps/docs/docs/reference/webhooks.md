@@ -79,8 +79,10 @@ The mirror is a local operating view, not a replacement for GitHub. Issue, branc
 review, and check records retain GitHub identity and current state. Check suites and workflow runs
 attach to the pull request whose current head SHA matches the event, preventing stale CI from being
 shown as the present result. Reconciliation discovers matching changes that happened outside
-Facility and records them on the story timeline without attributing them to an agent turn unless
-the final SHA proves that relationship.
+Facility and records them on the story timeline. Checks, branch heads, branch deletions, and pull
+request heads name a turn only when, as the observation is first recorded, exactly one completed,
+error-free Git capture on the story ended on the observed commit and recorded it among the commits
+that are new since that turn started.
 
 ## App subscriptions
 

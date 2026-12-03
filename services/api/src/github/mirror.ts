@@ -385,11 +385,12 @@ export class GithubMirrorService {
       headSha: input.headSha,
     });
     if (linked) {
+      const turnId = await this.revisionTurnId(repository, linked.story.id, input.headSha);
       await appendStoryEvidence(this.db, {
         orgId: repository.orgId,
         projectId: repository.projectId,
         storyId: linked.story.id,
-        turnId: linked.turnId,
+        turnId,
         source: "github",
         type: "github.branch_observed",
         externalKey: `branch:${repository.id}:${input.name}:${input.headSha}`,
@@ -399,7 +400,7 @@ export class GithubMirrorService {
           branch: input.name,
           headSha: input.headSha,
           protected: input.protected ?? previous?.protected ?? false,
-          actor: linked.turnId ? "facility-turn" : "external",
+          actor: turnId ? "facility-turn" : "external",
         },
       });
     }
@@ -425,11 +426,12 @@ export class GithubMirrorService {
       headSha: previous.headSha,
     });
     if (linked) {
+      const turnId = await this.revisionTurnId(repository, linked.story.id, previous.headSha);
       await appendStoryEvidence(this.db, {
         orgId: repository.orgId,
         projectId: repository.projectId,
         storyId: linked.story.id,
-        turnId: linked.turnId,
+        turnId,
         source: "github",
         type: "github.branch_deleted",
         externalKey: `branch:${repository.id}:${name}:deleted:${previous.headSha}`,
@@ -438,7 +440,7 @@ export class GithubMirrorService {
           repository: `${repository.owner}/${repository.name}`,
           branch: name,
           headSha: previous.headSha,
-          actor: linked.turnId ? "facility-turn" : "external",
+          actor: turnId ? "facility-turn" : "external",
         },
       });
     }
@@ -641,11 +643,12 @@ export class GithubMirrorService {
         branch: saved.headRef,
         state: saved.state as "open" | "closed" | "merged",
       });
+      const turnId = await this.revisionTurnId(repository, linked.story.id, saved.headSha);
       await appendStoryEvidence(this.db, {
         orgId: repository.orgId,
         projectId: repository.projectId,
         storyId: linked.story.id,
-        turnId: linked.turnId,
+        turnId,
         source: "github",
         type: "github.pull_request_observed",
         externalKey: [
@@ -667,7 +670,7 @@ export class GithubMirrorService {
           headSha: saved.headSha,
           baseRef: saved.baseRef,
           url: saved.htmlUrl,
-          actor: linked.turnId ? "facility-turn" : "external",
+          actor: turnId ? "facility-turn" : "external",
         },
       });
     }
@@ -859,11 +862,12 @@ export class GithubMirrorService {
       });
     const linked = await this.linkedStory(repository, { pullNumber, headSha });
     if (!linked) return 1;
+    const turnId = await this.revisionTurnId(repository, linked.story.id, headSha);
     await appendStoryEvidence(this.db, {
       orgId: repository.orgId,
       projectId: repository.projectId,
       storyId: linked.story.id,
-      turnId: linked.turnId,
+      turnId,
       source: "github",
       type: "github.check_observed",
       externalKey: `check:${repository.id}:${checkId}:${status}:${conclusion ?? "none"}:${completedAt?.toISOString() ?? "active"}`,
@@ -877,7 +881,7 @@ export class GithubMirrorService {
         status: values.status,
         conclusion: values.conclusion,
         url: values.detailsUrl,
-        actor: linked.turnId ? "facility-turn" : "external",
+        actor: turnId ? "facility-turn" : "external",
       },
     });
     return 1;
@@ -1002,6 +1006,24 @@ export class GithubMirrorService {
       if (byIssue) return { story: byIssue };
     }
     return null;
+  }
+
+  private async revisionTurnId(repository: RepositoryRow, storyId: string, headSha: string) {
+    const [match, second] = await this.db
+      .select({ turnId: turnGitEvidence.turnId })
+      .from(turnGitEvidence)
+      .where(
+        and(
+          eq(turnGitEvidence.orgId, repository.orgId),
+          eq(turnGitEvidence.projectId, repository.projectId),
+          eq(turnGitEvidence.storyId, storyId),
+          eq(turnGitEvidence.finalSha, headSha),
+          isNull(turnGitEvidence.captureError),
+          sql`${turnGitEvidence.commits} @> ${JSON.stringify([{ sha: headSha }])}::jsonb`,
+        ),
+      )
+      .limit(2);
+    return second ? undefined : match?.turnId;
   }
 
   private async applyCiSignal(

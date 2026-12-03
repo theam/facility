@@ -27,7 +27,7 @@ import {
   turnUsage,
   workspaces,
 } from "@facility/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { GithubMirrorService, restCiSignal, webhookCiSignal } from "../src/github/mirror.js";
@@ -153,6 +153,15 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
       initialSha: "0".repeat(40),
       finalBranch: "facility/mirror",
       finalSha: "a".repeat(40),
+      commits: [
+        {
+          sha: "a".repeat(40),
+          author: "Facility Builder",
+          authoredAt: "2026-09-01T11:58:00+00:00",
+          subject: "Implement the mirror",
+        },
+      ],
+      startedAt: new Date("2026-09-01T11:55:00Z"),
       completedAt: new Date("2026-09-01T11:59:00Z"),
     });
   });
@@ -1057,6 +1066,193 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
         }),
       ]),
     );
+  });
+
+  it.each([
+    ["a check after a Reviewer turn", 301, "check", "reviewer"],
+    ["a check after a no-commit Builder reply", 302, "check", "reply"],
+    ["a check with two producers", 303, "check", "two producers"],
+    ["a check with no producer", 304, "check", "no producer"],
+    ["a branch head after a Reviewer turn", 305, "branch", "reviewer"],
+    ["a PR head after a Reviewer turn", 306, "pull", "reviewer"],
+    ["a deleted branch after a Reviewer turn", 307, "deleted", "reviewer"],
+    ["a check on a commit the run moved past", 308, "check", "moved past"],
+    ["a check after a run moved back to an older commit", 309, "check", "moved back"],
+    ["a check after a failed capture", 310, "check", "capture error"],
+  ] as const)("uses captured revision producers for %s", async (_name, number, kind, scenario) => {
+    const headSha = number.toString(16).padStart(40, "0");
+    const baseSha = "0".repeat(40);
+    const branch = "facility/mirror";
+    const builderTurnId = newId("turn");
+    const laterTurnId = newId("turn");
+    const engineSessionId = newId("esess");
+    const commits = [
+      {
+        sha: headSha,
+        author: "Facility Builder",
+        authoredAt: "2026-09-04T10:01:00+00:00",
+        subject: "Implement the change",
+      },
+    ];
+
+    async function recordCapture(
+      id: string,
+      agentName: string,
+      initialSha: string,
+      startedAt: string,
+      completedAt: string,
+      capture: { finalSha?: string; commits?: typeof commits; captureError?: string } = {},
+    ) {
+      await db
+        .insert(turns)
+        .values({ ...turnFixture(id, projectId, storyId, conversationId), agentName });
+      await db.insert(turnGitEvidence).values({
+        turnId: id,
+        orgId,
+        projectId,
+        storyId,
+        workspaceId,
+        engineSessionId: agentName === "reviewer" ? newId("esess") : engineSessionId,
+        initialBranch: branch,
+        initialSha,
+        finalBranch: branch,
+        finalSha: capture.finalSha ?? headSha,
+        commits: capture.commits ?? (initialSha === headSha ? [] : commits),
+        captureError: capture.captureError ?? null,
+        startedAt: new Date(startedAt),
+        completedAt: new Date(completedAt),
+      });
+    }
+
+    const laterSha = "f".repeat(40);
+    const builderCapture =
+      scenario === "moved past"
+        ? {
+            finalSha: laterSha,
+            commits: [
+              ...commits,
+              {
+                sha: laterSha,
+                author: "Facility Builder",
+                authoredAt: "2026-09-04T10:01:30+00:00",
+                subject: "Follow up",
+              },
+            ],
+          }
+        : scenario === "moved back"
+          ? { commits: [] }
+          : scenario === "capture error"
+            ? { captureError: "git log failed" }
+            : {};
+    if (scenario !== "no producer") {
+      await recordCapture(
+        builderTurnId,
+        "builder",
+        scenario === "moved back" ? laterSha : baseSha,
+        "2026-09-04T10:00:00Z",
+        "2026-09-04T10:02:00Z",
+        builderCapture,
+      );
+    }
+    if (scenario !== "moved back") {
+      await recordCapture(
+        laterTurnId,
+        scenario === "reviewer" ? "reviewer" : "builder",
+        scenario === "two producers" ? baseSha : headSha,
+        "2026-09-04T10:03:00Z",
+        "2026-09-04T10:04:00Z",
+      );
+    }
+
+    const repository = {
+      full_name: `acme/app-${suffix}`,
+      name: `app-${suffix}`,
+      owner: { login: "acme" },
+    };
+    const observations = {
+      check: {
+        eventType: "check_run",
+        evidenceType: "github.check_observed",
+        payload: {
+          action: "completed",
+          check_run: {
+            id: number,
+            name: "verify",
+            status: "completed",
+            conclusion: "success",
+            head_sha: headSha,
+            started_at: "2026-09-04T10:05:00Z",
+            completed_at: "2026-09-04T10:06:00Z",
+            details_url: `https://github.com/${repository.full_name}/actions/runs/${number}`,
+            pull_requests: [],
+          },
+        },
+      },
+      branch: {
+        eventType: "push",
+        evidenceType: "github.branch_observed",
+        payload: { ref: `refs/heads/${branch}`, after: headSha },
+      },
+      deleted: {
+        eventType: "push",
+        evidenceType: "github.branch_deleted",
+        payload: { ref: `refs/heads/${branch}-${number}`, after: baseSha, deleted: true },
+      },
+      pull: {
+        eventType: "pull_request",
+        evidenceType: "github.pull_request_observed",
+        payload: {
+          action: "opened",
+          pull_request: {
+            number,
+            title: "Implement the change",
+            state: "open",
+            draft: false,
+            html_url: `https://github.com/${repository.full_name}/pull/${number}`,
+            head: { ref: branch, sha: headSha },
+            base: { ref: "main" },
+            updated_at: "2026-09-04T10:06:00Z",
+          },
+        },
+      },
+    };
+    const { eventType, evidenceType, payload } = observations[kind];
+    const mirror = new GithubMirrorService(db, async () => {
+      throw new Error("reconciliation is not used in this test");
+    });
+    if (kind === "deleted") {
+      await mirror.handleWebhook({
+        id: `delivery-attribution-${number}-created`,
+        orgId,
+        eventType: "push",
+        payload: { repository, ref: `refs/heads/${branch}-${number}`, after: headSha },
+      });
+    }
+    await mirror.handleWebhook({
+      id: `delivery-attribution-${number}`,
+      orgId,
+      eventType,
+      payload: { repository, ...payload },
+    });
+
+    const observed = await db
+      .select()
+      .from(storyEvidenceEvents)
+      .where(
+        and(
+          eq(storyEvidenceEvents.projectId, projectId),
+          eq(storyEvidenceEvents.type, evidenceType),
+          sql`${storyEvidenceEvents.data}->>'headSha' = ${headSha}`,
+        ),
+      );
+    expect(observed).toHaveLength(1);
+    const [evidence] = observed;
+    expect(evidence).toMatchObject({ storyId });
+    const expectedTurnId = scenario === "reviewer" || scenario === "reply" ? builderTurnId : null;
+    expect(evidence?.turnId).toBe(expectedTurnId);
+    expect(evidence?.data).toMatchObject({
+      actor: expectedTurnId ? "facility-turn" : "external",
+    });
   });
 });
 
