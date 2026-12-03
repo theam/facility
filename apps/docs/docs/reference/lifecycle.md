@@ -89,9 +89,13 @@ own outcome. Limits protect the control plane from unbounded histories: at most 
 2,000 changed files are stored for one turn, with truncation marked in the event.
 
 GitHub branches, pull requests, reviews, and checks are observed through webhooks and periodic
-reconciliation. A matching final SHA links the fact to an exact turn. Facts that can be associated
-only through the story's branch, pull request, or closing issue remain story-level external changes
-rather than being attributed to an agent.
+reconciliation. A check, branch head, branch deletion, or pull request head names a turn when, as
+the observation is first recorded, exactly one completed, error-free Git capture on the story ended
+on the observed commit and recorded it among the commits that are new since that turn started. A
+review names the latest turn whose final SHA matches the commit GitHub reports for the review, or
+the pull request head when GitHub reports none, when such a turn exists. Facts that can be
+associated only through the story's branch, pull request, or closing issue remain story-level
+external changes rather than being attributed to an agent.
 
 The story response orders these facts with turn activity, artifacts, attention, and creation in a
 single timeline. Source time and observation time are both retained because an event discovered by
