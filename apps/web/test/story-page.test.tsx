@@ -412,6 +412,28 @@ describe("story overview integration", () => {
     expect(mocks.calls.filter((call) => call === "environment")).toHaveLength(1);
   });
 
+  it("shows open notices with the heading, so a link to #story-attention has its target", async () => {
+    setUp(["workspaces:execute"]);
+    mocks.bundle.attention = mocks.bundle.attention.map((item) => ({ ...item, status: "open" }));
+    let release = () => {};
+    mocks.environmentGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const page = stream({}, "shell");
+    try {
+      const headed = await within(() => page.text().includes("</h1>"), 2000);
+      expect(headed).toBe(true);
+      const notices = parse(page.text()).querySelector("#story-attention");
+      expect(notices, "the open notices waited for the held environment read").not.toBeNull();
+      expect(notices?.textContent).toContain("Old failure");
+      expect(notices?.textContent).not.toContain("Dismiss");
+    } finally {
+      release();
+    }
+    await page.finished();
+    expect(parse(page.text()).textContent).toContain("Dismiss");
+  });
+
   it("fails a missing story before any of the page streams, so it keeps its 404", async () => {
     setUp(["workspaces:execute"]);
     mocks.storyMissing = true;
