@@ -1,6 +1,7 @@
 import { cardClassName, Eyebrow, StatusDot } from "@facility/ui";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { Suspense } from "react";
 import { ErrorNotice, Offline } from "@/components/offline";
 import { LiveRefresh } from "@/components/shell/live-refresh";
 import { AttentionActions } from "@/components/story/attention-actions";
@@ -18,7 +19,7 @@ import { StoryTimeline } from "@/components/story/story-timeline";
 import { StoryWorkflowPanel } from "@/components/story/story-workflow";
 import { WorkspaceControls } from "@/components/story/workspace-story-controls";
 import { WorkspaceVariables } from "@/components/story/workspace-variables";
-import { api, type StoryEnvironment } from "@/lib/api";
+import { api, type StoryEnvironment, type WorkspaceStoryBundle } from "@/lib/api";
 import { titleStatus } from "@/lib/backlog-presentation";
 import { can } from "@/lib/permissions";
 import { storyFocus } from "@/lib/story-focus";
@@ -43,6 +44,7 @@ export async function generateMetadata({ params }: { params: Promise<{ number: s
  * conversation as requests and the responses they produced, and the
  * environment below. Activity, logs and evidence stay folded and are fetched
  * only when opened; opening the page starts nothing and wakes nothing.
+ * The header renders first and the details stream in.
  */
 export default async function StoryPage({
   params,
@@ -52,27 +54,10 @@ export default async function StoryPage({
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { projectId, number: storyId } = await params;
-  const { selection, messageId, messageError } = readStoryReviewLink(await searchParams);
-  const [detail, conversation, environment, agents, me, consultations, workflow, linkedPlan] =
-    await Promise.all([
-      api.workspaceStory(projectId, storyId),
-      messageError
-        ? Promise.resolve({
-            ok: false as const,
-            status: 400,
-            offline: false,
-            message: messageError,
-          })
-        : api.workspaceStoryConversation(projectId, storyId, undefined, messageId),
-      api.workspaceStoryEnvironment(projectId, storyId),
-      api.storyAgents(projectId),
-      api.me(),
-      api.workspaceStoryConsultations(projectId, storyId),
-      api.storyWorkflow(projectId, storyId),
-      selection?.revision
-        ? api.storyPlanRevision(projectId, storyId, selection.revision)
-        : Promise.resolve(null),
-    ]);
+  const review = readStoryReviewLink(await searchParams);
+  const storyRead = api.workspaceStory(projectId, storyId);
+  const details = readStoryDetails(projectId, storyId, review);
+  const detail = await storyRead;
 
   if (!detail.ok) {
     if (detail.offline) return <Offline />;
@@ -81,58 +66,11 @@ export default async function StoryPage({
   }
 
   const bundle = detail.data;
-  if (selection && linkedPlan) {
-    if (!linkedPlan.ok) selection.error = `Couldn't load the linked plan — ${linkedPlan.message}`;
-    else if (
-      linkedPlan.data.revision !== selection.revision ||
-      (selection.digest && linkedPlan.data.digest !== selection.digest)
-    )
-      selection.error =
-        "The saved plan does not match this link's revision and digest. Open the current plan explicitly to continue.";
-    else selection.plan = linkedPlan.data;
-  }
-  const focusError =
-    messageId &&
-    conversation.ok &&
-    (conversation.data.focus?.messageId !== messageId ||
-      !conversation.data.messages.some((message) => message.id === messageId))
-      ? "The requested source message was not returned. The latest conversation has not been substituted."
-      : null;
   const story = bundle.story;
   const activity = storyActivity(bundle);
-  const openAttention = bundle.attention
-    .filter((item) => item.status === "open")
-    .sort(
-      (a, b) => Number(a.kind === "agent_ready_review") - Number(b.kind === "agent_ready_review"),
-    );
-  const resolvedAttention = bundle.attention.filter((item) => item.status !== "open");
-  const currentEnvironment = environment.ok ? environment.data : null;
-  const agentRows = agents.ok ? agents.data.agents : [];
-  const permissions = me.ok ? me.data.permissions : [];
-  const canExecute = can(permissions, "workspaces:execute");
-  const canWrite = can(permissions, "projects:write");
-  const canConfigureIntegration = canWrite && can(permissions, "repos:write");
-  const canRecordIntegration = can(permissions, "stories:write");
-  const canComplete = canWrite && can(permissions, "github:write");
-  const activeTurn =
-    bundle.turns.find((turn) => turn.state === "running") ??
-    bundle.turns.find((turn) => turn.state === "queued") ??
-    null;
-  const waiting = openAttention.filter((item) => item.kind === "agent_waiting");
-  const waitingTurnIds = waiting.map((item) => item.turnId).filter((id): id is string => !!id);
-  const waitingAgent =
-    waiting
-      .map((item) => bundle.turns.find((turn) => turn.id === item.turnId)?.agentName ?? null)
-      .find((name) => name !== null) ?? null;
 
-  const focus = storyFocus(
-    bundle,
-    workflow.ok ? workflow.data : undefined,
-    selection ? { revision: selection.revision } : false,
-  );
   return (
     <div className="mx-auto flex max-w-4xl flex-col gap-6">
-      <LiveRefresh seconds={8} />
       <header className="flex flex-col gap-2">
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-(--mut)">
           <Link
@@ -168,15 +106,9 @@ export default async function StoryPage({
             {story.title}
           </h1>
           <section aria-label="Environment actions" className="shrink-0">
-            <WorkspaceControls
-              projectId={projectId}
-              story={story}
-              workspace={bundle.workspace}
-              canExecute={canExecute}
-              canPreview={canExecute || can(permissions, "previews:read")}
-              canWrite={canWrite}
-              computeState={currentEnvironment?.inspection.state}
-            />
+            <Suspense fallback={null}>
+              <StoryWorkspaceActions projectId={projectId} bundle={bundle} details={details} />
+            </Suspense>
           </section>
         </div>
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-(--mut)">
@@ -199,6 +131,163 @@ export default async function StoryPage({
         </p>
       </header>
 
+      <Suspense
+        fallback={
+          <p role="status" className="text-[12px] text-(--mut)">
+            Loading story details…
+          </p>
+        }
+      >
+        <StoryDetails
+          projectId={projectId}
+          storyId={storyId}
+          bundle={bundle}
+          review={review}
+          details={details}
+        />
+      </Suspense>
+    </div>
+  );
+}
+
+type StoryReviewLink = ReturnType<typeof readStoryReviewLink>;
+type StoryDetailsPromise = ReturnType<typeof readStoryDetails>;
+
+async function readStoryDetails(
+  projectId: string,
+  storyId: string,
+  { selection, messageId, messageError }: StoryReviewLink,
+) {
+  try {
+    const [conversation, environment, agents, me, consultations, workflow, linkedPlan] =
+      await Promise.all([
+        messageError
+          ? Promise.resolve({
+              ok: false as const,
+              status: 400,
+              offline: false,
+              message: messageError,
+            })
+          : api.workspaceStoryConversation(projectId, storyId, undefined, messageId),
+        api.workspaceStoryEnvironment(projectId, storyId),
+        api.storyAgents(projectId),
+        api.me(),
+        api.workspaceStoryConsultations(projectId, storyId),
+        api.storyWorkflow(projectId, storyId),
+        selection?.revision
+          ? api.storyPlanRevision(projectId, storyId, selection.revision)
+          : Promise.resolve(null),
+      ]);
+
+    return {
+      ok: true as const,
+      data: { conversation, environment, agents, me, consultations, workflow, linkedPlan },
+    };
+  } catch (error) {
+    return { ok: false as const, error };
+  }
+}
+
+async function StoryWorkspaceActions({
+  projectId,
+  bundle,
+  details,
+}: {
+  projectId: string;
+  bundle: WorkspaceStoryBundle;
+  details: StoryDetailsPromise;
+}) {
+  const result = await details;
+  if (!result.ok) throw result.error;
+
+  const { environment, me } = result.data;
+  const currentEnvironment = environment.ok ? environment.data : null;
+  const permissions = me.ok ? me.data.permissions : [];
+  const canExecute = can(permissions, "workspaces:execute");
+  const canWrite = can(permissions, "projects:write");
+
+  return (
+    <WorkspaceControls
+      projectId={projectId}
+      story={bundle.story}
+      workspace={bundle.workspace}
+      canExecute={canExecute}
+      canPreview={canExecute || can(permissions, "previews:read")}
+      canWrite={canWrite}
+      computeState={currentEnvironment?.inspection.state}
+    />
+  );
+}
+
+async function StoryDetails({
+  projectId,
+  storyId,
+  bundle,
+  review: { selection, messageId, messageError },
+  details,
+}: {
+  projectId: string;
+  storyId: string;
+  bundle: WorkspaceStoryBundle;
+  review: StoryReviewLink;
+  details: StoryDetailsPromise;
+}) {
+  const result = await details;
+  if (!result.ok) throw result.error;
+
+  const { conversation, environment, agents, me, consultations, workflow, linkedPlan } =
+    result.data;
+  if (selection && linkedPlan) {
+    if (!linkedPlan.ok) selection.error = `Couldn't load the linked plan — ${linkedPlan.message}`;
+    else if (
+      linkedPlan.data.revision !== selection.revision ||
+      (selection.digest && linkedPlan.data.digest !== selection.digest)
+    )
+      selection.error =
+        "The saved plan does not match this link's revision and digest. Open the current plan explicitly to continue.";
+    else selection.plan = linkedPlan.data;
+  }
+  const focusError =
+    messageId &&
+    conversation.ok &&
+    (conversation.data.focus?.messageId !== messageId ||
+      !conversation.data.messages.some((message) => message.id === messageId))
+      ? "The requested source message was not returned. The latest conversation has not been substituted."
+      : null;
+  const story = bundle.story;
+  const openAttention = bundle.attention
+    .filter((item) => item.status === "open")
+    .sort(
+      (a, b) => Number(a.kind === "agent_ready_review") - Number(b.kind === "agent_ready_review"),
+    );
+  const resolvedAttention = bundle.attention.filter((item) => item.status !== "open");
+  const currentEnvironment = environment.ok ? environment.data : null;
+  const agentRows = agents.ok ? agents.data.agents : [];
+  const permissions = me.ok ? me.data.permissions : [];
+  const canExecute = can(permissions, "workspaces:execute");
+  const canWrite = can(permissions, "projects:write");
+  const canConfigureIntegration = canWrite && can(permissions, "repos:write");
+  const canRecordIntegration = can(permissions, "stories:write");
+  const canComplete = canWrite && can(permissions, "github:write");
+  const activeTurn =
+    bundle.turns.find((turn) => turn.state === "running") ??
+    bundle.turns.find((turn) => turn.state === "queued") ??
+    null;
+  const waiting = openAttention.filter((item) => item.kind === "agent_waiting");
+  const waitingTurnIds = waiting.map((item) => item.turnId).filter((id): id is string => !!id);
+  const waitingAgent =
+    waiting
+      .map((item) => bundle.turns.find((turn) => turn.id === item.turnId)?.agentName ?? null)
+      .find((name) => name !== null) ?? null;
+
+  const focus = storyFocus(
+    bundle,
+    workflow.ok ? workflow.data : undefined,
+    selection ? { revision: selection.revision } : false,
+  );
+  return (
+    <>
+      <LiveRefresh seconds={8} />
       {openAttention.length > 0 ? (
         <section
           id="story-attention"
@@ -680,7 +769,7 @@ export default async function StoryPage({
           </div>
         </section>
       ) : null}
-    </div>
+    </>
   );
 }
 
