@@ -1126,20 +1126,31 @@ export async function registerStoryWorkspaceRoutes(app: FastifyInstance, config:
   );
 }
 
-function encodeTimelineCursor(cursor: { at: Date; id: string }) {
-  return Buffer.from(JSON.stringify({ at: cursor.at.toISOString(), id: cursor.id })).toString(
-    "base64url",
-  );
+function encodeTimelineCursor(cursor: { at: string; id: string }) {
+  return Buffer.from(JSON.stringify({ at: cursor.at, id: cursor.id })).toString("base64url");
 }
 
-function decodeTimelineCursor(value: string): { at: Date; id: string } {
+// UTC ISO time with up to microsecond precision; cursors issued before
+// microseconds were kept carry three fraction digits and still decode.
+// Year 0000 is refused because Postgres has no year zero.
+const timelineCursorTime = /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+
+function decodeTimelineCursor(value: string): { at: string; id: string } {
   try {
     const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as {
       at?: unknown;
       id?: unknown;
     };
-    const at = typeof parsed.at === "string" ? new Date(parsed.at) : new Date(Number.NaN);
-    if (!Number.isFinite(at.getTime()) || typeof parsed.id !== "string" || !parsed.id) {
+    const at = typeof parsed.at === "string" ? parsed.at : "";
+    const parsedAt = new Date(at);
+    if (
+      !timelineCursorTime.test(at) ||
+      !Number.isFinite(parsedAt.getTime()) ||
+      // Rejects calendar overflow such as February 30, which Postgres would refuse.
+      parsedAt.toISOString().slice(0, 19) !== at.slice(0, 19) ||
+      typeof parsed.id !== "string" ||
+      !parsed.id
+    ) {
       throw new Error("invalid");
     }
     return { at, id: parsed.id };
