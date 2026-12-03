@@ -95,6 +95,7 @@ export function MembersList({
                     <Button
                       size="sm"
                       variant={armedRemove === m.userId ? "danger" : "outline"}
+                      className="shrink-0"
                       disabled={busy !== null}
                       onClick={() => {
                         if (armedRemove !== m.userId) {
@@ -131,9 +132,14 @@ export function MembersList({
             onChange={(e) => setEmail(e.target.value)}
             placeholder="teammate@company.com"
             aria-label="Invite email"
-            className="w-64"
+            className="max-w-64"
           />
-          <Select value={roleId} onChange={(e) => setRoleId(e.target.value)} aria-label="Role">
+          <Select
+            value={roleId}
+            onChange={(e) => setRoleId(e.target.value)}
+            aria-label="Role"
+            className="max-w-40"
+          >
             {roles.map((role) => (
               <option key={role.id} value={role.id}>
                 {role.name}
