@@ -12,8 +12,32 @@ export function redactEvent(value: unknown, secrets: string[]): Record<string, u
   return visit(value) as Record<string, unknown>;
 }
 
+/**
+ * Secrets can overlap: a password is often also inside a declared connection URL.
+ * Replacing them one by one in list order would let a shorter secret break the
+ * longer one's match and leave the rest of it in the output, so every match is
+ * found in the original text first and overlapping matches are hidden together.
+ */
 export function redactString(value: string, secrets: string[]) {
-  return secrets
-    .filter(Boolean)
-    .reduce((current, secret) => current.replaceAll(secret, "[REDACTED]"), value);
+  const matches: Array<[start: number, end: number]> = [];
+  for (const secret of new Set(secrets)) {
+    if (!secret) continue;
+    for (let at = value.indexOf(secret); at !== -1; at = value.indexOf(secret, at + 1))
+      matches.push([at, at + secret.length]);
+  }
+  if (matches.length === 0) return value;
+  matches.sort((a, b) => a[0] - b[0]);
+  let redacted = "";
+  let cursor = 0;
+  let [start, end] = matches[0] as [number, number];
+  for (const [nextStart, nextEnd] of matches.slice(1)) {
+    if (nextStart < end) {
+      end = Math.max(end, nextEnd);
+      continue;
+    }
+    redacted += `${value.slice(cursor, start)}[REDACTED]`;
+    cursor = end;
+    [start, end] = [nextStart, nextEnd];
+  }
+  return `${redacted}${value.slice(cursor, start)}[REDACTED]${value.slice(end)}`;
 }
