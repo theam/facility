@@ -328,8 +328,10 @@ describe("workspace preview HTTP and WebSocket proxy", () => {
       );
     });
     backendWs = new WebSocketServer({ server: backend });
-    backendWs.on("connection", (socket) =>
-      socket.on("message", (data) => socket.send(`echo:${data}`)),
+    backendWs.on("connection", (socket, request) =>
+      socket.on("message", (data) =>
+        socket.send(String(data) === "url" ? `url:${request.url}` : `echo:${data}`),
+      ),
     );
     await new Promise<void>((resolve) => backend.listen(0, "127.0.0.1", resolve));
     const backendPort = (backend.address() as { port: number }).port;
@@ -425,6 +427,29 @@ describe("workspace preview HTTP and WebSocket proxy", () => {
         "ping",
       ),
     ).rejects.toThrow();
+  });
+
+  it.each([
+    "/login?next=/a?b=1",
+    "/oauth/start?redirect=/cb?code=abc&state=xyz",
+    "/search/100%25",
+    "/tags/c%23",
+    "/files/a%2Fb.txt",
+    "/wiki/What%3F",
+  ])("forwards %s to the application as the browser sent it", async (path) => {
+    const cookie = `${previewCookieName(sessionId)}=${cookieToken}`;
+    const response = await fetch(`${appOrigin}/workspace-preview/${sessionId}${path}`, {
+      headers: { cookie },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ url: path });
+    await expect(
+      websocketMessage(
+        `${appOrigin.replace("http:", "ws:")}/workspace-preview/${sessionId}${path}`,
+        cookie,
+        "url",
+      ),
+    ).resolves.toBe(`url:${path}`);
   });
 });
 
