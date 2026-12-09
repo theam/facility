@@ -16,6 +16,7 @@ import {
   workspaces,
 } from "@facility/db";
 import cookie from "@fastify/cookie";
+import formbody from "@fastify/formbody";
 import websocket from "@fastify/websocket";
 import { eq } from "drizzle-orm";
 import Fastify from "fastify";
@@ -374,6 +375,8 @@ describe("workspace preview HTTP and WebSocket proxy", () => {
     app.setSerializerCompiler(serializerCompiler);
     await app.register(cookie);
     await app.register(websocket);
+    // Interactive MCP OAuth registers formbody on the root instance (pnpm dev does).
+    await app.register(formbody);
     app.decorate("storyDomain", { previews } as unknown as StoryDomain);
     await registerWorkspacePreviewRoutes(app, config);
     await app.listen({ port: 0, host: "127.0.0.1" });
@@ -450,6 +453,22 @@ describe("workspace preview HTTP and WebSocket proxy", () => {
         "url",
       ),
     ).resolves.toBe(`url:${path}`);
+  });
+
+  it.each([
+    "application/json",
+    "application/x-www-form-urlencoded",
+    "multipart/form-data; boundary=example",
+    "text/x-component",
+  ])("preserves %s bodies byte-for-byte", async (type) => {
+    const body = Buffer.from("test=one%26two\r\n\u0000\u00ff");
+    const response = await fetch(`${appOrigin}/workspace-preview/${sessionId}/action`, {
+      method: "POST",
+      headers: { cookie: `${previewCookieName(sessionId)}=${cookieToken}`, "content-type": type },
+      body,
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ method: "POST", body: body.toString("utf8") });
   });
 });
 
