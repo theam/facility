@@ -97,6 +97,10 @@ are removed; apps cannot overwrite reserved Facility cookies through Set-Cookie.
 The global Facility login cookie stays on the control-plane host. App login, such
 as Auth0, remains a separate step with its own callback configuration.
 
+The gateway also passes early termination through. If the application's response
+breaks off, the gateway ends its own response; if the client leaves, the gateway
+closes the open application request.
+
 Only exact single-label `https://<sandbox-route>.vercel.run` origins are accepted.
 `vercel.run` is a public suffix, so separate route hosts are separate browser sites.
 URLs are obtained from the provider SDK and published only after a credentialed

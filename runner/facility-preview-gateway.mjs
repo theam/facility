@@ -2,6 +2,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, request as upstreamRequest } from "node:http";
 import { connect } from "node:net";
+import { pipeline } from "node:stream";
 import { pathToFileURL } from "node:url";
 
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -266,12 +267,18 @@ export function createPreviewGateway({ target, secret, native, fetchImpl = fetch
             .filter((value) => !reserved(value.split("=", 1)[0].trim()))
             .map((value) => value.replace(/;\s*Domain=[^;]*/gi, ""));
         response.writeHead(upstream.statusCode ?? 502, headers);
-        upstream.pipe(response);
+        // End each side when the other ends abnormally: a browser waiting on a dead stream never
+        // reconnects, and an application keeps writing to a browser that has left.
+        pipeline(upstream, response, () => {});
       },
     );
     outgoing.on("error", () => {
       if (!response.headersSent) response.writeHead(502);
       response.end("Preview service unavailable");
+    });
+    // The browser can also leave before the application answers, as with a long poll.
+    response.on("close", () => {
+      if (!response.writableFinished) outgoing.destroy();
     });
     incoming.pipe(outgoing);
   });
