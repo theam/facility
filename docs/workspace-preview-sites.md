@@ -9,6 +9,11 @@ Applications that use OAuth, root routes, cookies or server actions need a stabl
 origin per workspace and service. The session-specific path proxy remains
 available for simple previews. Configure dedicated origins for complete apps.
 
+The path proxy forwards the request path, query and body as the browser sent them,
+with bodies limited to 1 MiB. It passes only a fixed set of headers in each
+direction, so the application receives no cookies or `Authorization` header and
+its `Set-Cookie` responses are dropped.
+
 `FACILITY_PREVIEW_SITES` is a secret JSON array loaded by the API at startup:
 
 ```json

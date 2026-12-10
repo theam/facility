@@ -69,18 +69,16 @@ export async function registerWorkspacePreviewRoutes(app: FastifyInstance, confi
 
   const proxy = async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as z.infer<typeof SessionPathParams>;
-    const path = (request.params as z.infer<typeof SessionPathParams>)["*"] ?? "";
     const token = request.cookies[previewCookieName(sessionId)] ?? "";
     const session = await translate(() => previews.authorize(sessionId, token));
-    const target = await translate(() =>
-      previews.target(session, pathWithQuery(path, request.url)),
-    );
-    const body =
-      request.method === "GET" || request.method === "HEAD" ? undefined : requestBody(request);
+    const target = await translate(() => previews.target(session, wirePath(request.url)));
     const upstream = await upstreamRequest(target.url, {
       method: request.method as "GET",
       headers: forwardedHeaders(request.headers, target.gatewayToken),
-      body,
+      body:
+        request.method === "GET" || request.method === "HEAD"
+          ? undefined
+          : (request.body as Buffer | undefined),
     });
     reply.status(upstream.statusCode);
     reply.header("referrer-policy", "no-referrer");
@@ -100,6 +98,21 @@ export async function registerWorkspacePreviewRoutes(app: FastifyInstance, confi
     return reply.send(upstream.body);
   };
 
+  await app.register(async (scoped) => {
+    // Keep form, multipart, RSC/server-action and JSON payloads byte-for-byte, as site mode does.
+    scoped.removeAllContentTypeParsers();
+    scoped.addContentTypeParser("*", { parseAs: "buffer" }, (_request, body, done) =>
+      done(null, body),
+    );
+    registerProxyRoutes(scoped, proxy, previews);
+  });
+}
+
+function registerProxyRoutes(
+  app: FastifyInstance,
+  proxy: (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply>,
+  previews: FastifyInstance["storyDomain"]["previews"],
+) {
   for (const url of ["/workspace-preview/:sessionId", "/workspace-preview/:sessionId/*"]) {
     const pathSuffix = url.endsWith("/*") ? "Path" : "";
     app.route({
@@ -114,7 +127,6 @@ export async function registerWorkspacePreviewRoutes(app: FastifyInstance, confi
       handler: proxy,
       wsHandler: (socket, request) => {
         const { sessionId } = request.params as z.infer<typeof SessionPathParams>;
-        const path = (request.params as z.infer<typeof SessionPathParams>)["*"] ?? "";
         const token = request.cookies[previewCookieName(sessionId)] ?? "";
         const pending: Array<{ data: WebSocket.RawData; binary: boolean }> = [];
         let upstream: WebSocket | undefined;
@@ -124,7 +136,7 @@ export async function registerWorkspacePreviewRoutes(app: FastifyInstance, confi
         });
         const authorized = previews
           .authorize(sessionId, token)
-          .then((session) => previews.target(session, pathWithQuery(path, request.url)));
+          .then((session) => previews.target(session, wirePath(request.url)));
         void authorized
           .then((target) => {
             const targetUrl = new URL(target.url);
@@ -167,9 +179,12 @@ function closeWebSocket(socket: WebSocket, code: number, reason: string) {
   else socket.terminate();
 }
 
-function pathWithQuery(path: string, requestUrl: string) {
-  const query = requestUrl.includes("?") ? `?${requestUrl.split("?", 2)[1]}` : "";
-  return `${path}${query}`;
+// Preserve the wire path and query: Fastify's wildcard params are decoded. Split after the raw
+// session segment, whose length can differ from the decoded id's.
+function wirePath(requestUrl: string) {
+  const afterPrefix = requestUrl.slice("/workspace-preview/".length);
+  const sessionEnd = afterPrefix.search(/[/?]/);
+  return sessionEnd === -1 ? "/" : afterPrefix.slice(sessionEnd);
 }
 
 function forwardedHeaders(
@@ -185,12 +200,6 @@ function forwardedHeaders(
     if (headers[name]) forwarded[name] = String(headers[name]);
   }
   return forwarded;
-}
-
-function requestBody(request: FastifyRequest) {
-  if (request.body === undefined || request.body === null) return undefined;
-  if (typeof request.body === "string" || Buffer.isBuffer(request.body)) return request.body;
-  return JSON.stringify(request.body);
 }
 
 function rewriteLocation(location: string, sessionId: string, upstream: URL) {
