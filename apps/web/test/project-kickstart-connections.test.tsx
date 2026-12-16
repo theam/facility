@@ -136,3 +136,21 @@ it("does not reuse the old App when a failed preview is retried with another ins
     fetch.mock.calls.filter(([url]) => String(url).includes("/kickstart/preview")),
   ).toHaveLength(1);
 });
+
+it("refuses to create a project when no GitHub App installation is visible", async () => {
+  const original = fetch.getMockImplementation();
+  if (!original) throw new Error("Missing fetch fixture");
+  fetch.mockImplementation(async (url: string, init?: RequestInit) =>
+    url === "/api/v1/github/installations" ? Response.json([]) : original(url, init),
+  );
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await act(async () => root.render(<KickstartPage />));
+  await click("type owner/name");
+  await type("acme/payments-service", "big-boot/service");
+  await click("Preview kickstart");
+  expect(container.textContent).toContain("Install the Facility GitHub App on big-boot");
+  expect(
+    fetch.mock.calls.some(([url, init]) => url === "/api/v1/projects" && init?.method === "POST"),
+  ).toBe(false);
+});

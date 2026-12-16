@@ -205,10 +205,11 @@ export default function KickstartPage() {
     const s = source;
     if (!s || !name.trim() || !effectiveSlug) return;
     const owner = s.kind === "existing" ? s.repo.owner : s.owner;
-    if (
-      activeInstallation &&
-      activeInstallation.accountLogin.toLowerCase() !== owner.toLowerCase()
-    ) {
+    if (!activeInstallation) {
+      setError(`Install the Facility GitHub App on ${owner} before creating the project.`);
+      return;
+    }
+    if (activeInstallation.accountLogin.toLowerCase() !== owner.toLowerCase()) {
       setError(`Select a GitHub connection for ${owner} before creating the project.`);
       return;
     }
