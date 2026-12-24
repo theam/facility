@@ -701,24 +701,29 @@ export class TurnDispatcher {
           ? githubRateLimitRetryAt(error)
           : undefined;
       if (retryAfter) {
-        const deferred = await this.db
-          .update(turns)
-          .set({ state: "queued", retryAfter, startedAt: null, updatedAt: new Date() })
-          .where(
-            and(
-              eq(turns.orgId, input.orgId),
-              eq(turns.projectId, input.projectId),
-              eq(turns.id, input.turnId),
-              eq(turns.state, "running"),
-            ),
-          )
-          .returning({ id: turns.id });
-        if (deferred.length > 0) {
-          await appendTurnEvent(this.db, {
+        const deferred = await this.db.transaction(async (rawTx) => {
+          const tx = rawTx as unknown as FacilityDb;
+          const rows = await tx
+            .update(turns)
+            .set({ state: "queued", retryAfter, startedAt: null, updatedAt: new Date() })
+            .where(
+              and(
+                eq(turns.orgId, input.orgId),
+                eq(turns.projectId, input.projectId),
+                eq(turns.id, input.turnId),
+                eq(turns.state, "running"),
+              ),
+            )
+            .returning({ id: turns.id });
+          if (rows.length === 0) return false;
+          await appendTurnEvent(tx, {
             ...eventBase,
             type: "turn.deferred",
             data: { reason: "github_rate_limit", retryAfter: retryAfter.toISOString() },
           });
+          return true;
+        });
+        if (deferred) {
           return { claimed: true as const, state: "queued" as const, retryAfter };
         }
         await this.activateQueuedSuccessor({ ...input, storyId: turn.storyId });

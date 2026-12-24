@@ -7,9 +7,10 @@ import {
   storyPlanDecisions,
   storyPlanRevisions,
   storyPlanStates,
+  turnEvents,
   turns,
 } from "@facility/db";
-import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { authorizePrincipal, observePrincipal } from "../auth/workspace-execution.js";
 import { ApiError } from "../errors.js";
@@ -244,21 +245,51 @@ async function planExecutionGate(
     repositoryIds: repositories.map((repository) => repository.id),
   };
 }
+
+// A pre-engine deferral keeps the turn ID. Its durable event sequence identifies
+// the next admission without rewriting evidence or relying on wall-clock order.
+export function executionReceiptKey(
+  scope: WorkflowScope,
+  turnId: string | typeof storyEvidenceEvents.turnId,
+) {
+  return sql<string>`'workflow:execution:' || ${turnId}::text || coalesce((
+    select ':after:' || ${turnEvents.seq}::text from ${turnEvents}
+    where ${turnEvents.turnId} = ${turnId}
+      and ${turnEvents.orgId} = ${scope.orgId}
+      and ${turnEvents.projectId} = ${scope.projectId}
+      and ${turnEvents.storyId} = ${scope.storyId}
+      and ${turnEvents.type} = 'turn.deferred'
+    order by ${turnEvents.seq} desc limit 1
+  ), '')`;
+}
+
 export async function recordPlanExecution(
   db: FacilityDb,
   scope: WorkflowScope,
   turnId: string,
   authorization: PlanExecutionAuthorization | null,
 ) {
-  if (authorization)
-    await appendStoryEvidence(db, {
-      ...scope,
-      turnId,
-      source: "facility",
-      type: "workflow.execution_authorized",
-      externalKey: `workflow:execution:${turnId}`,
-      data: authorization,
-    });
+  if (!authorization) return;
+  const [attempt] = await db
+    .select({ key: executionReceiptKey(scope, turnId) })
+    .from(turns)
+    .where(
+      and(
+        eq(turns.orgId, scope.orgId),
+        eq(turns.projectId, scope.projectId),
+        eq(turns.storyId, scope.storyId),
+        eq(turns.id, turnId),
+      ),
+    );
+  if (!attempt) throw new Error("Missing turn for execution receipt");
+  await appendStoryEvidence(db, {
+    ...scope,
+    turnId,
+    source: "facility",
+    type: "workflow.execution_authorized",
+    externalKey: attempt.key,
+    data: authorization,
+  });
 }
 export async function readPlanExecutionReceipt(
   db: FacilityDb,
@@ -273,7 +304,10 @@ export async function readPlanExecutionReceipt(
         eq(storyEvidenceEvents.orgId, scope.orgId),
         eq(storyEvidenceEvents.projectId, scope.projectId),
         eq(storyEvidenceEvents.storyId, scope.storyId),
-        eq(storyEvidenceEvents.externalKey, `workflow:execution:${turnId}`),
+        eq(storyEvidenceEvents.turnId, turnId),
+        eq(storyEvidenceEvents.source, "facility"),
+        eq(storyEvidenceEvents.type, "workflow.execution_authorized"),
+        eq(storyEvidenceEvents.externalKey, executionReceiptKey(scope, turnId)),
       ),
     )
     .limit(1);

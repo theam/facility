@@ -18,7 +18,11 @@ import {
   repositoryScopeDifference,
 } from "./plan-scope.js";
 import { latestReviewCycle, projectReviewCycle } from "./review-cycle-state.js";
-import { observePlanExecutionGate, readWorkflowPlan } from "./workflow-execution.js";
+import {
+  executionReceiptKey,
+  observePlanExecutionGate,
+  readWorkflowPlan,
+} from "./workflow-execution.js";
 import {
   readWorkflowPolicy,
   type WorkflowProjectScope,
@@ -108,6 +112,7 @@ export async function readStoryWorkflow(
         ? await tx
             .select({
               evidence: storyEvidenceEvents,
+              receiptKey: executionReceiptKey(scope, storyEvidenceEvents.turnId),
               turn: {
                 orgId: turns.orgId,
                 projectId: turns.projectId,
@@ -139,6 +144,10 @@ export async function readStoryWorkflow(
                 eq(storyEvidenceEvents.storyId, scope.storyId),
                 eq(storyEvidenceEvents.source, "facility"),
                 eq(storyEvidenceEvents.type, "workflow.execution_authorized"),
+                eq(
+                  storyEvidenceEvents.externalKey,
+                  executionReceiptKey(scope, storyEvidenceEvents.turnId),
+                ),
                 sql`${storyEvidenceEvents.data}->>'decisionId' = ${decision.id}`,
               ),
             )
@@ -147,7 +156,9 @@ export async function readStoryWorkflow(
         : [];
       const executionPage = executionRows
         .slice(0, 10)
-        .map((row) => (decision ? observePlanExecution(row.evidence, row.turn, decision) : null));
+        .map((row) =>
+          decision ? observePlanExecution(row.evidence, row.turn, decision, row.receiptKey) : null,
+        );
       const observedAt = new Date().toISOString();
       return {
         schemaVersion: 1,

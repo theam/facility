@@ -56,6 +56,15 @@ describe("observed execution after approval", () => {
     expect(result).not.toHaveProperty("authorizerId");
     expect(result).not.toHaveProperty("data");
   });
+  it("links only the admission after the latest deferral", () => {
+    const current = `${evidence.externalKey}:after:12`;
+    const resumed = { ...evidence, externalKey: current };
+    expect(observePlanExecution(evidence, turn, decision, current)).toBeNull();
+    expect(
+      observePlanExecution(resumed, turn, decision, `${evidence.externalKey}:after:19`),
+    ).toBeNull();
+    expect(observePlanExecution(resumed, turn, decision, current)?.turnId).toBe(turn.id);
+  });
   it("rejects missing turns, cross-scope rows and untrusted or misattributed evidence", () => {
     expect(observePlanExecution(evidence, null, decision)).toBeNull();
     for (const patch of [{ orgId: "other" }, { projectId: "other" }, { storyId: "other" }]) {
