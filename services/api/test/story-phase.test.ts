@@ -229,16 +229,39 @@ describe("review decision", () => {
     );
     expect(reviewDecision([], null)).toBeNull();
   });
-  it("does not let a later comment cancel an approval", () => {
-    expect(
-      reviewDecision(
-        [
-          { author: "ana", state: "APPROVED", submittedAt: at("2026-09-01T00:00:00Z") },
-          { author: "ana", state: "COMMENTED", submittedAt: at("2026-09-02T00:00:00Z") },
-        ],
-        null,
-      ),
-    ).toBe("approved");
+  it.each([
+    "APPROVED",
+    "CHANGES_REQUESTED",
+  ])("preserves %s across a later comment in either row order", (state) => {
+    const decision = { author: "ana", state, submittedAt: at("2026-09-01T00:00:00Z") };
+    const comment = { author: "ana", state: "COMMENTED", submittedAt: at("2026-09-02T00:00:00Z") };
+    expect(reviewDecision([decision, comment], null)).toBe(state.toLowerCase());
+    expect(reviewDecision([comment, decision], null)).toBe(state.toLowerCase());
+  });
+  it("keeps a change request visible when another reviewer approves", () => {
+    const request = {
+      author: "ana",
+      state: "CHANGES_REQUESTED",
+      submittedAt: at("2026-09-01T00:00:00Z"),
+    };
+    const comment = { author: "ana", state: "COMMENTED", submittedAt: at("2026-09-02T00:00:00Z") };
+    const approval = { author: "ben", state: "APPROVED", submittedAt: at("2026-09-03T00:00:00Z") };
+    for (const rows of [
+      [request, comment, approval],
+      [request, approval, comment],
+      [comment, request, approval],
+      [comment, approval, request],
+      [approval, request, comment],
+      [approval, comment, request],
+    ]) {
+      const reviewState = reviewDecision(rows, null);
+      expect(derivePhase({ pullRequest: { ...openPull, reviewState }, openAttention: [] })).toEqual(
+        {
+          phase: "attention",
+          reason: "changes_requested",
+        },
+      );
+    }
   });
 });
 
