@@ -144,30 +144,33 @@ export function pickPullRequest<T extends { state: string; draft: boolean; updat
 }
 
 /**
- * GitHub-style review decision: the latest review from each reviewer counts,
- * changes requested outranks approval, and comment-only reviews never approve.
+ * Compare timestamps only between decisions from the same reviewer.
+ * A comment is only a fallback when nobody has approved or requested changes.
  */
 export function reviewDecision(
   reviews: Array<{ author: string | null; state: string; submittedAt: Date | null }>,
   pullAuthor: string | null,
 ): ReviewState {
   const latest = new Map<string, { state: string; submittedAt: number }>();
+  let hasComment = false;
   for (const review of reviews) {
     const author = review.author ?? "";
     if (!author || author === pullAuthor) continue;
     const state = review.state.toLowerCase();
-    if (!["approved", "changes_requested", "commented"].includes(state)) continue;
+    if (state === "commented") {
+      hasComment = true;
+      continue;
+    }
+    if (state !== "approved" && state !== "changes_requested") continue;
     const submittedAt = review.submittedAt?.getTime() ?? 0;
     const previous = latest.get(author);
-    if (state === "commented" && previous && previous.state !== "commented") continue;
     if (!previous || submittedAt >= previous.submittedAt)
       latest.set(author, { state, submittedAt });
   }
   const states = [...latest.values()].map((entry) => entry.state);
-  if (states.length === 0) return null;
   if (states.includes("changes_requested")) return "changes_requested";
   if (states.includes("approved")) return "approved";
-  return "commented";
+  return hasComment ? "commented" : null;
 }
 
 const TITLE_LIMIT = 80;
