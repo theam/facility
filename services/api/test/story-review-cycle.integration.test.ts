@@ -183,7 +183,14 @@ describe("bounded review cycle with real storage and the existing dispatcher", (
     hold?: { entered: () => void; released: Promise<void> };
     reviewsHold?: { pull: number; entered: () => void; released: Promise<void> };
   } = {};
+  const checksForHead = new Map<
+    number,
+    { id: number; name: string; status: string; conclusion: string | null }
+  >();
   const request = vi.fn(async (route: string, args: Record<string, unknown>) => {
+    if (route.endsWith("/check-runs")) return { data: { check_runs: [...checksForHead.values()] } };
+    if (route.endsWith("/status"))
+      return { data: { state: "pending", total_count: 0, statuses: [] } };
     if (route.startsWith("GET ") && route.endsWith("/pulls/{pull_number}")) {
       if (github.down) throw Object.assign(new Error("Service unavailable"), { status: 503 });
       if (github.hold) {
@@ -1350,4 +1357,97 @@ describe("bounded review cycle with real storage and the existing dispatcher", (
     });
     expect(await dispatch(turnId)).toEqual({ claimed: false });
   });
+
+  it("does not admit the Reviewer when a passing check_run webhook follows a failing or in-progress check_run", async () => {
+    const webhookFor = async (
+      id: string,
+      pull: Pull,
+      checkId: number,
+      name: string,
+      status: string,
+      conclusion: string | null,
+    ) => {
+      checksForHead.set(checkId, { id: checkId, name, status, conclusion });
+      await domain.mirror.handleWebhook({
+        id,
+        orgId,
+        projectId,
+        repositoryId: pull.repositoryId,
+        installationId: installation,
+        eventType: "check_run",
+        payload: {
+          repository: { full_name: pull.repository, name: pull.repo, owner: { login: owner } },
+          check_run: {
+            id: checkId,
+            name,
+            status,
+            conclusion,
+            head_sha: pull.head,
+            pull_requests: [{ number: pull.number }],
+          },
+        },
+      });
+    };
+
+    try {
+      // Failing case 1: tests fails on primary PR, then lint passes on the same headSha.
+      const failing = await story("minor", true);
+      const [failPrimary, failConsumer] = failing.items;
+      if (!failPrimary || !failConsumer) throw new Error("Missing PR fixtures");
+      await mirror(failConsumer, "success");
+      await webhookFor("rc-fail-tests", failPrimary, 7001, "tests", "completed", "failure");
+      await webhookFor("rc-fail-lint", failPrimary, 7002, "lint", "completed", "success");
+      await cycles.reconcile(scope(failing.storyId));
+      expect(await state(failing.storyId)).toMatchObject({
+        phase: "decision_required",
+        reason: "CI failed on a required PR head.",
+        reviewsStarted: 0,
+      });
+
+      checksForHead.clear();
+      // Clean up checks on the shared delivered SHA before testing the pending case.
+      await db
+        .delete(githubChecks)
+        .where(
+          and(
+            eq(githubChecks.repositoryId, failPrimary.repositoryId),
+            eq(githubChecks.headSha, delivered),
+          ),
+        );
+
+      // Failing case 2: tests is still in_progress on primary PR, then lint passes on the same headSha.
+      const pendingStory = await story("minor", true);
+      const [pendPrimary, pendConsumer] = pendingStory.items;
+      if (!pendPrimary || !pendConsumer) throw new Error("Missing PR fixtures");
+      await mirror(pendConsumer, "success");
+      await webhookFor("rc-pend-tests", pendPrimary, 7003, "tests", "in_progress", null);
+      await webhookFor("rc-pend-lint", pendPrimary, 7004, "lint", "completed", "success");
+      await cycles.reconcile(scope(pendingStory.storyId));
+      expect(await state(pendingStory.storyId)).toMatchObject({
+        phase: "waiting_for_evidence",
+        activeTurnId: null,
+        reviewsStarted: 0,
+      });
+
+      // Control: once tests completes with success, the cycle admits and finishes the review.
+      await webhookFor("rc-pend-tests-ok", pendPrimary, 7003, "tests", "completed", "success");
+      await cycles.reconcile(scope(pendingStory.storyId));
+      await dispatch(await active(pendingStory.storyId));
+      expect(await state(pendingStory.storyId)).toMatchObject({
+        phase: "human_review",
+        reviewsStarted: 1,
+      });
+    } finally {
+      checksForHead.clear();
+      await db
+        .delete(githubChecks)
+        .where(
+          and(
+            eq(githubChecks.orgId, orgId),
+            eq(githubChecks.projectId, projectId),
+            eq(githubChecks.headSha, delivered),
+          ),
+        );
+    }
+  }, 20_000);
 });

@@ -349,6 +349,11 @@ states and commits. Stale observations require GitHub reconciliation before deli
 evaluated. The observed revision identifies the required heads without requiring you to enter
 commit hashes. GitHub still controls required checks and branch protection.
 
+Before a passing webhook can turn a PR green, Facility reads the combined commit status and
+check runs for that commit. This requires read access to both Commit statuses and Checks.
+A missing read permission or an incomplete page of check runs can leave the previous result
+in place. Check the current PR on GitHub if the two views disagree.
+
 `facility_get_delivery` and `facility_set_delivery` provide the same register over MCP. See the
 [MCP reference](../reference/mcp.md#record-all-delivery-prs) for revision, completeness and retry
 semantics. The register preserves the existing source PR association and lifecycle; a source PR
