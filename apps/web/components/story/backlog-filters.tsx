@@ -3,7 +3,7 @@
 import { buttonClassName, cx } from "@facility/ui";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useId, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import type { ProjectBacklog } from "@/lib/api";
 import {
   activeFilterCount,
@@ -33,6 +33,18 @@ export function BacklogFilters({
   const form = useRef<HTMLFormElement>(null);
   const searchId = useId();
   const submit = () => form.current?.requestSubmit();
+  // The inputs are uncontrolled, so the browser keeps what was typed or ticked when
+  // the URL changes some other way (Clear, a label link, Back). Follow the URL, but
+  // only when the filters change: a live refresh must not erase half-typed text.
+  const applied = storiesHref(projectId, search);
+  const { sort } = search;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `applied` is the trigger.
+  useEffect(() => {
+    if (!form.current) return;
+    form.current.reset();
+    // reset() returns a select to its first rendered option, not the current one.
+    (form.current.elements.namedItem("sort") as HTMLSelectElement).value = sort;
+  }, [applied, sort]);
   const active = activeFilterCount(search);
   const assigneeOptions = facets.assignees.filter(
     (person) =>
