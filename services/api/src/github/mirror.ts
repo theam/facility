@@ -19,6 +19,7 @@ import { appendStoryEvidence } from "../stories/evidence.js";
 import { isGithubIssueStory } from "../stories/phase.js";
 import type { StoryWorkspaceService } from "../stories/service.js";
 import { FacilityGithubClient, type GithubClientFactory } from "./client.js";
+import { githubRateLimitRetryAt } from "./rate-limit.js";
 import {
   assertGithubRepositoryBinding,
   type GithubRepositoryBinding,
@@ -34,6 +35,11 @@ type MirrorStories = {
   [K in "reconcileIssue" | "markMerged" | "associatePullRequest"]: (
     ...args: Parameters<StoryWorkspaceService[K]>
   ) => Promise<unknown>;
+};
+type CiObservation = { at: number | null; state: string | null };
+type CiConfirmation = {
+  observed: Map<number, CiObservation>;
+  result: ReturnType<typeof restCiSignal>;
 };
 type WebhookInput = {
   id: string;
@@ -68,6 +74,8 @@ export class GithubMirrorService {
           githubRepositoryId: repository.githubRepositoryId,
         }
       : undefined;
+    // Network reads must not hold the project or repository locks.
+    const confirmation = await this.confirmSuccessfulSignal(repository, input);
     const effects: Array<() => Promise<unknown>> = [];
     const defer = async (effect: () => Promise<unknown>) => {
       effects.push(effect);
@@ -115,7 +123,7 @@ export class GithubMirrorService {
           ? (repositoryId, pullNumber) => defer(() => onPullObserved(repositoryId, pullNumber))
           : undefined,
       );
-      return writer.applyWebhook(repository, input);
+      return writer.applyWebhook(repository, input, confirmation);
     });
     // Nested services acquire their own fences. No pool connection survives these awaits.
     // Pull observers reconcile the committed mirror, rather than consuming the old payload.
@@ -123,7 +131,11 @@ export class GithubMirrorService {
     return result;
   }
 
-  private async applyWebhook(repository: RepositoryRow, input: WebhookInput) {
+  private async applyWebhook(
+    repository: RepositoryRow,
+    input: WebhookInput,
+    confirmation: CiConfirmation | null,
+  ) {
     let mirrored = 0;
     const branches = await this.applyBranchSignal(repository, input.eventType, input.payload);
     const issue = object(input.payload.issue);
@@ -149,7 +161,7 @@ export class GithubMirrorService {
       Object.keys(checkRun).length > 0
         ? await this.upsertCheck(repository, checkRun, firstPullNumber(checkRun))
         : 0;
-    const ciUpdated = await this.applyCiSignal(repository, input);
+    const ciUpdated = await this.applyCiSignal(repository, input, confirmation);
     return { mirrored, branches, reviews, checks, ciUpdated };
   }
 
@@ -1004,28 +1016,104 @@ export class GithubMirrorService {
     return null;
   }
 
+  /** A single green job cannot resolve other jobs on the PR. Confirm once per
+   * head, outside the transaction, using the same rollup as scheduled sync. */
+  private async confirmSuccessfulSignal(
+    repository: RepositoryRow,
+    input: WebhookInput,
+  ): Promise<CiConfirmation | null> {
+    const signal = webhookCiSignal(input.eventType, input.payload);
+    if (signal?.state !== "success" || !repository.installationId) return null;
+    const rows = await this.db
+      .select({
+        number: githubPullRequests.number,
+        state: githubPullRequests.state,
+        ciState: githubPullRequests.ciState,
+        at: githubPullRequests.ciUpdatedAt,
+      })
+      .from(githubPullRequests)
+      .where(
+        and(
+          eq(githubPullRequests.orgId, repository.orgId),
+          eq(githubPullRequests.projectId, repository.projectId),
+          eq(githubPullRequests.repositoryId, repository.id),
+          eq(githubPullRequests.headSha, signal.headSha),
+        ),
+      );
+    const observed = new Map<number, CiObservation>();
+    for (const row of rows) {
+      if (
+        signal.pullNumbers.length ? !signal.pullNumbers.includes(row.number) : row.state !== "open"
+      )
+        continue;
+      if (row.ciState !== "success")
+        observed.set(row.number, { at: row.at?.getTime() ?? null, state: row.ciState });
+    }
+    if (!observed.size) return null;
+    const [installation] = await this.db
+      .select()
+      .from(githubInstallations)
+      .where(
+        and(
+          eq(githubInstallations.orgId, repository.orgId),
+          eq(githubInstallations.id, repository.installationId),
+        ),
+      )
+      .limit(1);
+    if (!installation || installation.suspendedAt) return null;
+    const client = new FacilityGithubClient(
+      await this.githubFactory(installation.installationId, repository.githubRepositoryId),
+      {
+        githubRepositoryId: repository.githubRepositoryId,
+        owner: repository.owner,
+        repo: repository.name,
+        defaultBranch: repository.defaultBranch,
+      },
+    );
+    const snapshot = await readHeadCi(client, signal.headSha).catch((error: unknown) => {
+      // Preserve the existing retry path for throttling. A missing read scope
+      // must not prevent mirroring the individual run or dispatching triggers.
+      if (object(error).status !== 403 || githubRateLimitRetryAt(error)) throw error;
+      return null;
+    });
+    if (!snapshot) return null;
+    const { statusResponse, checkRunsResponse } = snapshot;
+    const checks = object(checkRunsResponse);
+    const result = restCiSignal(statusResponse, checkRunsResponse);
+    // A partial page cannot establish that all checks passed.
+    if (
+      result?.state === "success" &&
+      (!Array.isArray(checks.check_runs) ||
+        Number(checks.total_count) > checks.check_runs.length ||
+        !ciState(object(statusResponse).state))
+    )
+      return null;
+    return { observed, result };
+  }
+
   private async applyCiSignal(
     repository: RepositoryRow,
-    input: {
-      id: string;
-      eventType: string;
-      payload: JsonObject;
-    },
+    input: WebhookInput,
+    confirmation: CiConfirmation | null,
   ) {
     const signal = webhookCiSignal(input.eventType, input.payload);
     if (!signal) return 0;
+    const rollup = signal.state === "success" ? confirmation?.result : signal;
+    if (!rollup) return 0;
     const pullNumbers =
       signal.pullNumbers.length > 0
         ? signal.pullNumbers
         : await this.pullNumbersForHead(repository.id, signal.headSha);
     let updated = 0;
-    for (const pullNumber of pullNumbers) {
+    for (const pullNumber of [...new Set(pullNumbers)].sort((a, b) => a - b)) {
+      if (confirmation && !confirmation.observed.has(pullNumber)) continue;
       updated += await this.recordCi(repository, {
         pullNumber,
         headSha: signal.headSha,
-        state: signal.state,
-        failureNames: signal.failureNames,
-        sourceEventId: `${repository.id}:${input.id}:${pullNumber}:${signal.headSha}:${signal.state}`,
+        state: rollup.state,
+        failureNames: rollup.failureNames,
+        expectedObservation: confirmation?.observed.get(pullNumber),
+        sourceEventId: `${repository.id}:${input.id}:${pullNumber}:${signal.headSha}:${rollup.state}`,
       });
     }
     return updated;
@@ -1039,13 +1127,7 @@ export class GithubMirrorService {
     const pullNumber = positiveInteger(pull.number);
     const headSha = string(object(pull.head).sha);
     if (!pullNumber || !headSha) return { ciUpdates: 0, checks: 0 };
-    const [statusResponse, checkRunsResponse] = await Promise.all([
-      client.request("GET /repos/{owner}/{repo}/commits/{ref}/status", { ref: headSha }),
-      client.request("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", {
-        ref: headSha,
-        per_page: 100,
-      }),
-    ]);
+    const { statusResponse, checkRunsResponse } = await readHeadCi(client, headSha);
     const checkRuns = array(object(checkRunsResponse).check_runs).map(object);
     let checks = 0;
     for (const check of checkRuns) checks += await this.upsertCheck(repository, check, pullNumber);
@@ -1083,12 +1165,14 @@ export class GithubMirrorService {
       state: "pending" | "success" | "failure";
       failureNames: string[];
       sourceEventId?: string;
+      expectedObservation?: CiObservation;
     },
   ) {
     const previous = (
       await this.db
         .select({
           currentHeadSha: githubPullRequests.headSha,
+          at: githubPullRequests.ciUpdatedAt,
           ciHeadSha: githubPullRequests.ciHeadSha,
           state: githubPullRequests.ciState,
           failureNames: githubPullRequests.ciFailureNames,
@@ -1100,10 +1184,25 @@ export class GithubMirrorService {
             eq(githubPullRequests.number, input.pullNumber),
           ),
         )
+        .for("update")
         .limit(1)
     )[0];
     if (!previous) return 0;
     if (previous.currentHeadSha !== input.headSha) return 0;
+    // A concurrent webhook may have recorded new evidence during the remote read.
+    if (
+      input.expectedObservation &&
+      (input.expectedObservation.at !== (previous.at?.getTime() ?? null) ||
+        input.expectedObservation.state !== previous.state)
+    )
+      return 0;
+    if (
+      input.sourceEventId &&
+      input.expectedObservation === undefined &&
+      input.state === "pending" &&
+      previous.state === "failure"
+    )
+      return 0;
     const failureNames = sanitizedNames(input.failureNames);
     const now = new Date();
     await this.db
@@ -1233,6 +1332,17 @@ export function webhookCiSignal(
     pullNumbers,
     failureNames: state === "failure" && name ? [name] : [],
   };
+}
+
+async function readHeadCi(client: FacilityGithubClient, headSha: string) {
+  const [statusResponse, checkRunsResponse] = await Promise.all([
+    client.request("GET /repos/{owner}/{repo}/commits/{ref}/status", { ref: headSha }),
+    client.request("GET /repos/{owner}/{repo}/commits/{ref}/check-runs", {
+      ref: headSha,
+      per_page: 100,
+    }),
+  ]);
+  return { statusResponse, checkRunsResponse };
 }
 
 export function restCiSignal(

@@ -1058,9 +1058,162 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
       ]),
     );
   });
-});
 
-describe("GitHub CI signal parsing", () => {
+  it("checks the whole head before a green webhook can clear a failure or pending check", async () => {
+    const runs = new Map<
+      number,
+      { id: number; name: string; status: string; conclusion: string | null; app: { id: number } }
+    >();
+    let truncated = false;
+    let statusError: number | undefined;
+    let duringRead: (() => Promise<void>) | undefined;
+    let status = "success";
+    const request = vi.fn(async (route: string, args: Record<string, unknown> = {}) => {
+      expect(args.ref).toBe(head);
+      if (route.endsWith("/status")) {
+        if (statusError)
+          throw Object.assign(new Error("GitHub status unavailable"), { status: statusError });
+        return { data: { state: status, statuses: [] } };
+      }
+      if (route.endsWith("/check-runs")) {
+        const data = { check_runs: [...runs.values()], total_count: runs.size + Number(truncated) };
+        await duringRead?.();
+        return { data };
+      }
+      throw Error(route);
+    });
+    const mirror = new GithubMirrorService(db, async () => ({ request, rest: {} as never }));
+    const head = "9010".repeat(10);
+    const repository = {
+      full_name: `acme/app-${suffix}`,
+      name: `app-${suffix}`,
+      owner: { login: "acme" },
+    };
+    const openPr = async (number: number, headSha: string, branch: string) => {
+      await mirror.handleWebhook({
+        id: `delivery-open-pr-${number}`,
+        orgId,
+        eventType: "pull_request",
+        payload: {
+          action: "opened",
+          repository,
+          pull_request: {
+            number,
+            title: `CI aggregation PR #${number}`,
+            state: "open",
+            draft: false,
+            html_url: `https://github.com/acme/app-${suffix}/pull/${number}`,
+            head: { ref: branch, sha: headSha },
+            base: { ref: "main" },
+            updated_at: "2026-09-03T12:00:00Z",
+          },
+        },
+      });
+    };
+    const prRow = async (number: number) =>
+      (
+        await db
+          .select({
+            ciState: githubPullRequests.ciState,
+            ciFailureNames: githubPullRequests.ciFailureNames,
+          })
+          .from(githubPullRequests)
+          .where(
+            and(
+              eq(githubPullRequests.repositoryId, repositoryId),
+              eq(githubPullRequests.number, number),
+            ),
+          )
+      )[0];
+    const ciHistory = async (number: number) =>
+      db
+        .select({ state: githubCiEvents.state, failureNames: githubCiEvents.failureNames })
+        .from(githubCiEvents)
+        .where(
+          and(eq(githubCiEvents.repositoryId, repositoryId), eq(githubCiEvents.pullNumber, number)),
+        );
+
+    await openPr(901, head, "feat/ci-rollup");
+    async function check(id: number, name: string, conclusion: string | null, app = 1) {
+      const row = {
+        id,
+        name,
+        conclusion,
+        status: conclusion ? "completed" : "in_progress",
+        app: { id: app },
+      };
+      runs.set(id, row);
+      return mirror.handleWebhook({
+        id: randomUUID(),
+        orgId,
+        eventType: "check_run",
+        payload: {
+          repository,
+          check_run: { ...row, head_sha: head, pull_requests: [{ number: 901 }] },
+        },
+      });
+    }
+    await check(101, "tests", "failure");
+    expect(request).not.toHaveBeenCalled();
+    await check(102, "lint", "success");
+    expect(await prRow(901)).toEqual({ ciState: "failure", ciFailureNames: ["tests"] });
+    expect(await ciHistory(901)).toEqual([{ state: "failure", failureNames: ["tests"] }]);
+
+    // A job with the same label from another app cannot supersede the failure.
+    await check(103, "tests", "success", 2);
+    expect((await prRow(901))?.ciState).toBe("failure");
+    for (const eventType of ["check_suite", "workflow_run"]) {
+      await mirror.handleWebhook({
+        id: randomUUID(),
+        orgId,
+        eventType,
+        payload: {
+          repository,
+          [eventType]: {
+            head_sha: head,
+            status: "completed",
+            conclusion: "success",
+            pull_requests: [{ number: 901 }],
+          },
+        },
+      });
+      expect((await prRow(901))?.ciState).toBe("failure");
+    }
+
+    await check(104, "tests", null);
+    await check(105, "format", "success");
+    expect((await prRow(901))?.ciState).toBe("pending");
+    // A new attempt of the same job from the original app can recover.
+    truncated = true;
+    await check(104, "tests", "success");
+    expect((await prRow(901))?.ciState).toBe("pending");
+    truncated = false;
+    statusError = 403;
+    const denied = await check(111, "bench", "success");
+    expect(denied.checks).toBe(1);
+    expect((await prRow(901))?.ciState).toBe("pending");
+    statusError = 429;
+    await expect(check(112, "bench", "success")).rejects.toMatchObject({ status: 429 });
+    statusError = undefined;
+    status = "failure";
+    await check(106, "types", "success");
+    expect((await prRow(901))?.ciState).toBe("failure");
+    status = "success";
+    await check(107, "docs", "success");
+    expect(await prRow(901)).toEqual({ ciState: "success", ciFailureNames: [] });
+    const calls = request.mock.calls.length;
+    await check(108, "style", "success");
+    expect(request.mock.calls).toHaveLength(calls);
+
+    // A slower read must not overwrite a failure that arrived while it was in flight.
+    await check(109, "unit", null);
+    duringRead = async () => {
+      await check(110, "database", "failure");
+    };
+    await check(109, "unit", "success");
+    expect(await prRow(901)).toEqual({ ciState: "failure", ciFailureNames: ["database"] });
+  });
+
   it("maps terminal failures and ignores unsupported events", () => {
     expect(
       webhookCiSignal("workflow_run", {
