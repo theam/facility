@@ -45,6 +45,7 @@ export function observePlanExecution(
   evidence: Evidence,
   turn: Turn | null,
   decision: Decision,
+  receiptKey = `workflow:execution:${turn?.id}`,
 ): PlanExecutionObservation | null {
   const authorization = PlanExecutionAuthorizationSchema.safeParse(evidence.data);
   if (
@@ -53,7 +54,7 @@ export function observePlanExecution(
     decision.intent !== "approve" ||
     evidence.source !== "facility" ||
     evidence.type !== "workflow.execution_authorized" ||
-    evidence.externalKey !== `workflow:execution:${turn.id}` ||
+    evidence.externalKey !== receiptKey ||
     evidence.turnId !== turn.id ||
     [evidence, turn].some(
       (row) =>

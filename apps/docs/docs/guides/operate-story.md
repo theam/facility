@@ -271,6 +271,11 @@ start/end times and agent version remain inspectable. A running turn can still b
 environment; a successful turn does not accept delivery. When the review inspected a queued turn
 before confirmation, the page identifies that same turn by ID in the execution result.
 
+A GitHub rate limit can return a turn to the queue before the agent starts. The turn keeps its
+ID, but the earlier admission no longer counts as current execution. When the wait ends, Facility
+checks the current plan and policy again. A replacement plan still needs approval if the policy
+requires it. Earlier admission receipts remain in the story evidence.
+
 The standalone confirmation checks every eight seconds while relevant work is queued or running
 and the page is visible. It stops after terminal state, a newer decision or an error. A failed
 read preserves the approval receipt and clears the old execution claim; **Check execution again**
