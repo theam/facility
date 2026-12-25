@@ -172,7 +172,6 @@ export default async function ProjectStoriesPage({
           <EmptyState
             projectId={projectId}
             filtered={activeFilterCount(search) > 0 || search.phase.length > 0 || !!search.group}
-            hasAnything={Object.values(counts).some((count) => count > 0)}
             search={search}
           />
         ) : (
@@ -225,15 +224,13 @@ export default async function ProjectStoriesPage({
 function EmptyState({
   projectId,
   filtered,
-  hasAnything,
   search,
 }: {
   projectId: string;
   filtered: boolean;
-  hasAnything: boolean;
   search: ReturnType<typeof parseStoriesSearch>;
 }) {
-  if (filtered && hasAnything) {
+  if (filtered) {
     return (
       <div className="flex flex-col items-start gap-3 py-6 text-sm text-(--dim)">
         <p>Nothing matches these filters.</p>
