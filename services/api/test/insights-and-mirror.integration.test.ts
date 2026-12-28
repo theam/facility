@@ -255,7 +255,7 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
     const claudeModels = [
       ["claude-fable-5-1", 0.07275],
       ["claude-opus-5-5", 0.0292],
-      ["claude-sonnet-5-5", 0.0147],
+      ["claude-sonnet-5-5", 0.0146],
       ["claude-opus-5", 0.03675],
     ] as const;
     for (const [model, expectedCents] of claudeModels) {
@@ -303,7 +303,7 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
       });
       expect(await costs.record(claudeRecord)).toBeNull();
     }
-    expect((await costs.budgetState(orgId, projectId)).spentCents).toBeCloseTo(0.1534, 6);
+    expect((await costs.budgetState(orgId, projectId)).spentCents).toBeCloseTo(0.1533, 6);
     await expect(
       costs.assertTurnAllowed(orgId, projectId, "private-unpriced-model"),
     ).rejects.toMatchObject({ code: "budget_model_unpriced" });
