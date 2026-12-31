@@ -19,6 +19,7 @@ import { appendStoryEvidence } from "../stories/evidence.js";
 import { isGithubIssueStory } from "../stories/phase.js";
 import type { StoryWorkspaceService } from "../stories/service.js";
 import { FacilityGithubClient, type GithubClientFactory } from "./client.js";
+import { githubHeadRepository, isLocalHead } from "./head-repository.js";
 import {
   assertGithubRepositoryBinding,
   type GithubRepositoryBinding,
@@ -558,6 +559,7 @@ export class GithubMirrorService {
       draft: pull.draft === true,
       author: string(object(pull.user).login) ?? null,
       headRef,
+      ...githubHeadRepository(object(pull.head).repo),
       headSha,
       baseRef,
       htmlUrl,
@@ -584,6 +586,8 @@ export class GithubMirrorService {
               draft: values.draft,
               author: values.author,
               headRef: values.headRef,
+              headRepository: values.headRepository,
+              headRepositoryId: values.headRepositoryId,
               headSha: values.headSha,
               baseRef: values.baseRef,
               htmlUrl: values.htmlUrl,
@@ -630,15 +634,14 @@ export class GithubMirrorService {
     if (!saved) return null;
     const linked = await this.linkedStory(repository, {
       pullNumber: number,
-      branch: saved.headRef,
+      pull: saved,
       headSha: saved.headSha,
-      closingIssues: saved.closingIssues,
     });
     if (linked) {
       await this.associateStoryPullRequest(linked.story, {
         number,
         url: saved.htmlUrl,
-        branch: saved.headRef,
+        branch: isLocalHead(repository, saved) ? saved.headRef : linked.story.branch,
         state: saved.state as "open" | "closed" | "merged",
       });
       await appendStoryEvidence(this.db, {
@@ -677,7 +680,12 @@ export class GithubMirrorService {
 
   private async associateStoryPullRequest(
     story: typeof stories.$inferSelect,
-    pull: { number: number; url: string; branch: string; state: "open" | "closed" | "merged" },
+    pull: {
+      number: number;
+      url: string;
+      branch: string | null;
+      state: "open" | "closed" | "merged";
+    },
   ) {
     if (
       (story.pullRequestNumber !== null && story.pullRequestNumber !== pull.number) ||
@@ -717,7 +725,7 @@ export class GithubMirrorService {
           storyId: story.id,
           pullRequestNumber: pull.number,
           pullRequestUrl: pull.url,
-          branch: pull.branch,
+          branch: pull.branch ?? undefined,
         });
       }
       return;
@@ -899,18 +907,42 @@ export class GithubMirrorService {
     return Boolean(link);
   }
 
+  private async pullSource(repositoryId: string, pullNumber: number) {
+    return (
+      await this.db
+        .select({
+          headRef: githubPullRequests.headRef,
+          headRepository: githubPullRequests.headRepository,
+          headRepositoryId: githubPullRequests.headRepositoryId,
+          closingIssues: githubPullRequests.closingIssues,
+        })
+        .from(githubPullRequests)
+        .where(
+          and(
+            eq(githubPullRequests.repositoryId, repositoryId),
+            eq(githubPullRequests.number, pullNumber),
+          ),
+        )
+        .limit(1)
+    )[0];
+  }
+
   private async linkedStory(
     repository: RepositoryRow,
     input: {
       pullNumber?: number;
       branch?: string;
       headSha?: string;
-      closingIssues?: number[];
+      pull?: typeof githubPullRequests.$inferSelect;
     },
   ): Promise<{ story: typeof stories.$inferSelect; turnId?: string } | null> {
-    let branch = input.branch;
-    let closingIssues = input.closingIssues ?? [];
-    if (input.headSha) {
+    const mirroredPull =
+      input.pull ??
+      (input.pullNumber ? await this.pullSource(repository.id, input.pullNumber) : undefined);
+    // Only an exact PR link is authoritative for a fork or a legacy mirror row.
+    const localPull =
+      mirroredPull && isLocalHead(repository, mirroredPull) ? mirroredPull : undefined;
+    if (input.headSha && (!input.pullNumber || localPull)) {
       const exactTurn = (
         await this.db
           .select({ story: stories, turnId: turnGitEvidence.turnId })
@@ -946,24 +978,9 @@ export class GithubMirrorService {
           .limit(1)
       )[0];
       if (byPull) return { story: byPull };
-      const mirroredPull = (
-        await this.db
-          .select({
-            headRef: githubPullRequests.headRef,
-            closingIssues: githubPullRequests.closingIssues,
-          })
-          .from(githubPullRequests)
-          .where(
-            and(
-              eq(githubPullRequests.repositoryId, repository.id),
-              eq(githubPullRequests.number, input.pullNumber),
-            ),
-          )
-          .limit(1)
-      )[0];
-      branch ??= mirroredPull?.headRef;
-      if (closingIssues.length === 0) closingIssues = mirroredPull?.closingIssues ?? [];
+      if (!localPull) return null;
     }
+    const branch = input.branch ?? localPull?.headRef;
     if (branch) {
       const byBranch = (
         await this.db
@@ -982,7 +999,7 @@ export class GithubMirrorService {
       )[0];
       if (byBranch) return { story: byBranch };
     }
-    for (const issueNumber of closingIssues) {
+    for (const issueNumber of localPull?.closingIssues ?? []) {
       const byIssue = (
         await this.db
           .select()

@@ -45,6 +45,11 @@ id.
 GitHub webhook signatures are verified over the raw body before JSON parsing. The installation id
 must map to one active organization, and delivery ids are deduplicated within that installation.
 
+Facility uses a branch name to match a story only when GitHub identifies the connected repository
+as the source of the branch. A fork PR can still trigger a review in its own story. CI events with
+no PR number and no verified local branch do not start a turn. Existing PR links are preserved
+on upgrade. The next GitHub sync fills in the source repository for older mirror entries.
+
 Preview traffic uses a registered site separate from control-plane origins. One-time handoffs and
 host-only preview cookies prevent untrusted application JavaScript from inheriting the Facility web
 session. HTTP and WebSocket requests are authorized continuously rather than only when a preview
