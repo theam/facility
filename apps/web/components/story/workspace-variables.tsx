@@ -41,7 +41,10 @@ export function WorkspaceVariables({
     else setError(result.message);
   }
 
-  async function save(change: { variables: Record<string, string | null> } | { dotenv: string }) {
+  async function save(
+    change: { variables: Record<string, string | null> } | { dotenv: string },
+    onSaved?: () => void,
+  ) {
     if (!state) return;
     setPending(true);
     setError("");
@@ -56,9 +59,7 @@ export function WorkspaceVariables({
       return;
     }
     setState(result.data);
-    setName("");
-    setValue("");
-    setDotenv("");
+    onSaved?.();
     setNotice(
       "Saved. New agent runs and app starts use these values. Already-running processes keep their current environment until restarted.",
     );
@@ -164,7 +165,10 @@ export function WorkspaceVariables({
             className="grid gap-3"
             onSubmit={(event) => {
               event.preventDefault();
-              void save({ variables: { [name]: value } });
+              void save({ variables: { [name]: value } }, () => {
+                setName("");
+                setValue("");
+              });
             }}
           >
             <Field label="Variable name">
@@ -195,7 +199,7 @@ export function WorkspaceVariables({
               className="mt-3 grid gap-3"
               onSubmit={(event) => {
                 event.preventDefault();
-                void save({ dotenv });
+                void save({ dotenv }, () => setDotenv(""));
               }}
             >
               <Field label="Paste .env contents">
