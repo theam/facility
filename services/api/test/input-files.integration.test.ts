@@ -20,7 +20,7 @@ import {
   workspaces,
 } from "@facility/db";
 import { FacilityClient } from "@facility/sdk";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { createStoryDomain } from "../src/story-domain.js";
@@ -383,6 +383,89 @@ describe("story input file HTTP and domain boundaries", () => {
         ).statusCode,
       ).toBe(400);
   });
+  it("moves a file through its whole lifecycle on a single database connection", async () => {
+    const single = createDb(databaseUrl, { max: 1 });
+    const files = createStoryDomain({
+      db: single.db,
+      config,
+      runtime,
+      enqueue: async () => undefined,
+    }).inputFiles;
+    const actor = { type: "key" as const, id: keyId };
+    const lifecycle = async () => {
+      const prepared = await files.prepare(
+        scope,
+        {
+          name: "single.json",
+          size: bytes.length,
+          sha256,
+          mediaType: "application/json",
+          idempotencyKey: randomUUID(),
+          resume: false,
+        },
+        actor,
+      );
+      const id = prepared.file.id;
+      const token = prepared.upload.headers["x-facility-file-token"];
+      const attempt = randomUUID();
+      await files.beginUpload(projectId, scope.storyId, id, token, attempt);
+      await files.upload(projectId, scope.storyId, id, token, attempt, bytes);
+      const downloaded = await files.download(scope, id);
+      await files.remove(scope, id, actor);
+      return downloaded.bytes;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const running = lifecycle();
+      void running.catch(() => undefined);
+      expect(
+        await Promise.race([
+          running,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error("The upload requested another pooled connection")),
+              10_000,
+            );
+          }),
+        ]),
+      ).toEqual(bytes);
+    } finally {
+      clearTimeout(timer);
+      await single.client.end({ timeout: 1 });
+    }
+  }, 15_000);
+  it("denies an upload whose permission is revoked while it waits for the project lock", async () => {
+    const prepared = await prepare();
+    const write = vi.spyOn(runtime, "writeInputFile");
+    const lock = `facility:input-files:${scope.orgId}:${projectId}`;
+    try {
+      const uploading = await db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${lock}))`);
+        const pending = upload(prepared);
+        void pending.then(undefined, () => undefined);
+        await vi.waitFor(
+          async () => {
+            const waiting = await db.execute(sql`
+            select 1 from pg_locks
+            where locktype = 'advisory' and not granted
+              and database = (select oid from pg_database where datname = current_database())
+              and objid = (hashtext(${lock})::bigint & 4294967295)::oid
+          `);
+            expect(waiting).toHaveLength(1);
+          },
+          { timeout: 5_000 },
+        );
+        await db.update(apiKeys).set({ revokedAt: new Date() }).where(eq(apiKeys.id, keyId));
+        return { pending };
+      });
+      const response = await uploading.pending;
+      expect(response.statusCode, response.body).toBe(403);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+      await db.update(apiKeys).set({ revokedAt: null }).where(eq(apiKeys.id, keyId));
+    }
+  }, 15_000);
   it("references only available files, queues once, and keeps contents out of the prompt", async () => {
     const pending = await prepare();
     const message = {

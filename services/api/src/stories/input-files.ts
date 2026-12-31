@@ -249,8 +249,9 @@ export class StoryInputFileService {
     id: string,
     token: string,
     attemptId?: string,
+    db = this.db,
   ) {
-    const [row] = await this.db
+    const [row] = await db
       .select()
       .from(storyInputFiles)
       .where(
@@ -267,7 +268,7 @@ export class StoryInputFileService {
       row.expiresAt.getTime() <= Date.now()
     )
       throw new ApiError(401, "input_upload_invalid", "Upload grant is invalid or expired");
-    await authorizePrincipal(this.db, row, row.authorizer, ["workspaces:execute"]);
+    await authorizePrincipal(db, row, row.authorizer, ["workspaces:execute"]);
     if (
       attemptId
         ? row.state !== "uploading" || row.uploadAttemptId !== attemptId
@@ -278,7 +279,7 @@ export class StoryInputFileService {
         "input_upload_consumed",
         "Upload grant has already been consumed; read file status before retrying",
       );
-    await this.context(this.db, row, true);
+    await this.context(db, row, true);
     return row;
   }
 
@@ -326,8 +327,8 @@ export class StoryInputFileService {
     const file = await this.db.transaction(async (raw) => {
       const db = raw as unknown as FacilityDb;
       await this.lock(db, original);
-      const row = await this.authorizeUpload(projectId, storyId, id, token, attemptId);
-      await authorizePrincipal(db, row, row.authorizer, ["workspaces:execute"]);
+      // Stay on this connection: uploads waiting for the lock can hold the whole pool.
+      const row = await this.authorizeUpload(projectId, storyId, id, token, attemptId, db);
       const { workspace } = await this.context(db, row, true);
       try {
         verifyInputBytes(row, bytes);
