@@ -22,6 +22,28 @@ test("shipped containers pin a consistent Node 24 image above the October securi
 
 const lock = apiRequire("yaml").parse(readFileSync(resolve(root, "pnpm-lock.yaml"), "utf8"));
 const floors = {
+  "@grpc/grpc-js": { 1: "1.14.6" },
+  "cron-parser": { 5: "5.10.1" },
+  "cross-spawn": { 7: "7.1.1" },
+  "css-what": { 8: "8.1.0" },
+  dompurify: { 3: "3.5.0" },
+  domutils: { 4: "4.1.0" },
+  glob: { 15: "15.0.14" },
+  hono: { 4: "4.13.26" },
+  "html-minifier": { 5: "5.6.4" },
+  "http-proxy-middleware": { 2: "2.0.12" },
+  "js-yaml": { 3: "3.15.3", 4: "4.3.3" },
+  koa: { 3: "3.3.1" },
+  minimatch: { 3: "3.1.5", 5: "5.1.9", 11: "11.0.8" },
+  parse5: { 8: "8.1.1" },
+  "postcss-selector-parser": { 7: "7.1.8" },
+  protobufjs: { 7: "7.6.6" },
+  semver: { 6: "6.3.2", 7: "7.8.6" },
+  terser: { 5: "5.51.3" },
+  vite: { 8: "8.1.7" },
+  "webpack-dev-middleware": { 7: "7.4.6" },
+  "websocket-driver": { 0: "0.8.3" },
+  ws: { 7: "7.5.16", 8: "8.23.4" },
   "@hono/node-server": { 2: "2.1.3" },
   qs: { 6: "6.16.1" },
   zod: { 4: "4.6.6" },
@@ -46,28 +68,41 @@ for (const [name, majors] of Object.entries(floors)) {
   });
 }
 
-function isBelow(version, fixed) {
-  const [actual, floor] = [version, fixed].map(value => value.split(".").map(Number));
-  const index = actual.findIndex((part, position) => part !== floor[position]);
-  return index !== -1 && actual[index] < floor[index];
-}
-
-// GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249 are audit exceptions only for these
-// consumers. Reassess the exception before accepting another one or a new version.
-const auditExceptions = {
-  glob: { fixed: "14.0.2", consumers: ["@fastify/static@10.1.2"] },
-  minimatch: { fixed: "11.0.1", consumers: ["@redocly/openapi-core@1.34.17", "glob@13.0.6", "serve-handler@6.1.7"] },
-};
-for (const [name, { fixed, consumers }] of Object.entries(auditExceptions)) {
-  test(`unpatched ${name} stays limited to the consumers reviewed for its audit exception`, () => {
-    const found = new Set();
-    for (const [key, entry] of Object.entries({ ...lock.importers, ...lock.snapshots })) {
-      for (const dependencies of [entry.dependencies, entry.devDependencies, entry.optionalDependencies]) {
-        const locked = dependencies?.[name];
-        const version = (locked?.version ?? locked)?.replace(/\(.*$/, "");
-        if (version && isBelow(version, fixed)) found.add(key.replace(/\(.*$/, ""));
-      }
+test("only the reviewed docs and SDK consumers use the legacy minimatch API", () => {
+  const found = new Set();
+  for (const [key, entry] of Object.entries({ ...lock.importers, ...lock.snapshots })) {
+    for (const dependencies of [entry.dependencies, entry.devDependencies, entry.optionalDependencies]) {
+      const locked = dependencies?.minimatch;
+      if (/^[35]\./.test(locked?.version ?? locked)) found.add(key.replace(/\(.*$/, ""));
     }
-    assert.deepEqual([...found].sort(), consumers);
-  });
-}
+  }
+  assert.deepEqual([...found].sort(), ["@redocly/openapi-core@1.34.17", "serve-handler@6.1.7"]);
+});
+
+test("both docs consumers load the maintained HTML minifier and preserve rendered content", async () => {
+  assert.ok(!Object.keys(lock.packages).some(key => /^html-minifier-(terser|next)@/.test(key)));
+  const docs = createRequire(resolve(root, "apps/docs/package.json"));
+  const core = createRequire(docs.resolve("@docusaurus/core/package.json"));
+  const html = '<!doctype html><html><body><p>A &amp; B</p><script>const x = 1 + 1;</script></body></html>';
+  const bundler = await core("@docusaurus/bundler").getHtmlMinifier({ type: "terser" });
+  const plugin = createRequire(core.resolve("html-webpack-plugin"));
+  for (const result of [
+    (await bundler.minify(html)).code,
+    await plugin("html-minifier-terser").minify(html, { minifyJS: true }),
+  ]) {
+    assert.match(result, /<p>A &amp; B<\/p>/);
+    assert.match(result, /<script>const x=2;?<\/script>/);
+  }
+});
+
+test("pg-boss validates and evaluates schedules with the installed cron parser", async () => {
+  const Timekeeper = apiRequire("pg-boss/src/timekeeper");
+  const writes = [];
+  const db = { executeSql: async (_query, args) => writes.push(args) };
+  const timekeeper = new Timekeeper(db, { schema: "pgboss" });
+  await timekeeper.schedule("example", "0 9 * * 1-5", {}, { tz: "Europe/Madrid" });
+  await assert.rejects(timekeeper.schedule("invalid", "not a schedule"));
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].slice(0, 3), ["example", "0 9 * * 1-5", "Europe/Madrid"]);
+  assert.equal(typeof timekeeper.shouldSendIt("* * * * *", "UTC"), "boolean");
+});

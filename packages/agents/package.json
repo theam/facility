@@ -14,7 +14,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "cron-parser": "4.9.0",
+    "cron-parser": "5.12.1",
     "yaml": "^2.8.1",
     "zod": "^4.6.6"
   },

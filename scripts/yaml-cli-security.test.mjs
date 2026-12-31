@@ -34,7 +34,7 @@ test("real js-yaml CLI retains input, help, version and invalid-option behavior"
   assert.match(help.stdout, /--compact/);
   const version = run(["--version"]);
   assert.equal(version.status, 0, version.stderr);
-  assert.match(version.stdout, /^3\.15\.2\s*$/);
+  assert.match(version.stdout, /^3\.15\.3\s*$/);
   const invalid = run(["--not-a-real-option"]);
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /unrecognized arguments/);

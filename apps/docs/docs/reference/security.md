@@ -72,21 +72,12 @@ The API, web, and runner images build from the same digest-pinned
 shipped in 24.22.1, and the image test rejects an older base. Running containers
 keep their previous Node.js runtime until the images are rebuilt and redeployed.
 
-The all-severity audit remains part of `pnpm verify`; the refresh does not add
-audit exceptions or change existing exceptions. For deployment and verification,
-see [release and dependency controls](hardening.md#release-and-dependency-controls).
-
-The docs toolchain floors include `follow-redirects` 1.16.2 and `joi` 17.13.9 for
-the October 30, 2026 redirect credential and email validation advisories. Two
-moderate advisories from the same day are fixed only in new major releases, so
-the audit ignores them temporarily. GHSA-3g3m-2fjr-6pw4 affects `glob`, a
-dependency of the static file plugin behind the API's Swagger UI, which serves
-those files without running `glob`. GHSA-g3hv-75wg-m249 affects `minimatch`, used
-by that `glob` and by docs and SDK tooling. No caller passes `glob` an abort signal or
-`minimatch` an untrusted pattern. A lockfile test limits both exceptions to the
-reviewed consumer versions, so a new consumer or version requires reassessment.
-Their removal is tracked in [issue 530](https://github.com/theam/facility/issues/530),
-with a human review by November 17, 2026.
+The all-severity audit runs as part of `pnpm verify`. Only the two advisories covered by the
+local `image-size` patch remain on the ignore list. The docs build uses `html-minifier` through
+a CommonJS export for Docusaurus and its webpack plugin. The API and agent manifests use
+`cron-parser` 5, with a compatibility patch for the two scheduler calls in `pg-boss` 10.
+The queue schema stays unchanged. For deployment and verification, see
+[release and dependency controls](hardening.md#release-and-dependency-controls).
 
 The docs SVG optimizer `@svgr/plugin-svgo` 8.1.0 declares an unused `deepmerge`
 dependency affected by GHSA-gcqx-w48m-w2h4. A version-scoped override removes
