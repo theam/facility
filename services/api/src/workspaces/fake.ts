@@ -126,13 +126,24 @@ export class FakeWorkspaceRuntime implements WorkspaceRuntime {
         });
         const stdout: Buffer[] = [];
         const stderr: Buffer[] = [];
+        let outputFailed = false;
+        const deliver = (stream: "stdout" | "stderr", chunk: Buffer) => {
+          if (outputFailed) return;
+          try {
+            command.onOutput?.({ stream, data: chunk.toString("utf8") });
+          } catch (error) {
+            outputFailed = true;
+            reject(error);
+            child.kill();
+          }
+        };
         child.stdout.on("data", (chunk: Buffer) => {
           stdout.push(chunk);
-          command.onOutput?.({ stream: "stdout", data: chunk.toString("utf8") });
+          deliver("stdout", chunk);
         });
         child.stderr.on("data", (chunk: Buffer) => {
           stderr.push(chunk);
-          command.onOutput?.({ stream: "stderr", data: chunk.toString("utf8") });
+          deliver("stderr", chunk);
         });
         child.on("error", reject);
         child.on("close", (exitCode) =>
