@@ -102,7 +102,9 @@ issues, pull requests, reviews for linked pull requests, statuses, and check run
 delivery. A complete branch scan marks disappeared branches as deleted; an incomplete paginated
 scan does not.
 
-GitHub facts are linked to an exact turn when their SHA matches a recorded final turn SHA. Branch,
+Checks, branch heads, branch deletions, and pull request heads stay at story level unless, as the
+observation is first recorded, exactly one completed, error-free Git capture on the story ended on
+the observed commit and recorded it among the commits that are new since that turn started. Branch,
 pull-request, and closing-issue identity provide a story-level fallback for changes made outside
 Facility. Pull-request merge transitions a linked story to done and suspends compute without
 deleting the workspace.

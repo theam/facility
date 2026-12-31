@@ -138,9 +138,11 @@ exchanges and can continue it under the current user's project membership.
 The story timeline is the review path across the whole delivery. It shows which agent, model,
 session, workspace, branch, and initial SHA started each turn; the final SHA, commits, files, and
 dirty state; artifacts and attention; and the mirrored branch, pull request, reviews, and checks.
-An entry linked to a `turn_id` has an exact Facility attribution. An `external` GitHub actor means
-Facility associated the event with the story but could not prove that a particular turn produced
-it.
+Checks, branch heads, branch deletions, and pull request heads name a run when, as the entry is
+first recorded, exactly one completed, error-free Git capture on the story ended on the observed
+commit and recorded it among the commits that are new since that run started. Otherwise, the entry
+stays on the story without a run ID. An `external` GitHub actor means Facility associated the event
+with the story but could not prove that a particular turn produced it.
 
 When the story needs attention:
 
