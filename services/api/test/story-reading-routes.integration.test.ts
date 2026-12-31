@@ -755,6 +755,113 @@ describe("story reading routes", async () => {
     expect(invalid.statusCode).toBe(400);
   });
 
+  it("pages the timeline through events that share a sub-millisecond time", async () => {
+    // Agent events saved in one transaction share Postgres now(), which keeps
+    // microseconds. A page that ends inside such a batch must not lose the rest.
+    const batchStoryId = newId("story");
+    const batchConversationId = newId("sess");
+    const batchTurnId = newId("turn");
+    const created = new Date(Date.UTC(2026, 8, 12, 10, 0));
+    await db.insert(stories).values({
+      id: batchStoryId,
+      orgId,
+      projectId,
+      provider: "manual",
+      externalId: `reading-batch-${suffix}`,
+      title: "Batch story",
+      status: "review",
+      createdBy: { type: "user", id: "user_local_admin" },
+      createdAt: created,
+      updatedAt: created,
+    });
+    await db.insert(storyConversations).values({
+      id: batchConversationId,
+      orgId,
+      projectId,
+      storyId: batchStoryId,
+      nextSeq: 1,
+    });
+    const [template] = await db
+      .select()
+      .from(turns)
+      .where(eq(turns.id, turnIds[0] as string));
+    await db.insert(turns).values({
+      ...(template as typeof turns.$inferSelect),
+      id: batchTurnId,
+      storyId: batchStoryId,
+      conversationId: batchConversationId,
+      nextEventSeq: 5,
+    });
+    // Timestamps stay SQL text so no JavaScript Date rounds them in the fixture.
+    const times = [
+      "2026-09-12 11:00:00.123400+00",
+      "2026-09-12 11:00:00.123900+00",
+      "2026-09-12 11:00:00.123900+00",
+      "2026-09-12 11:01:00.000000+00",
+    ];
+    for (const [index, time] of times.entries()) {
+      await client`
+        insert into turn_events (org_id, project_id, story_id, turn_id, seq, type, data, created_at)
+        values (${orgId}, ${projectId}, ${batchStoryId}, ${batchTurnId}, ${index + 1},
+                'turn.started', '{}'::jsonb, ${time}::timestamptz)
+      `;
+    }
+    const timeline = `/v1/projects/${projectId}/workspace-stories/${batchStoryId}/timeline`;
+    const all = await app.inject({
+      method: "GET",
+      url: `${timeline}?limit=50`,
+      headers: viewer(),
+    });
+    expect(all.statusCode, all.body).toBe(200);
+    const expected = all.json().entries.map((entry: { id: string }) => entry.id);
+    expect(expected).toEqual([
+      `turn:${batchTurnId}:4`,
+      `turn:${batchTurnId}:3`,
+      `turn:${batchTurnId}:2`,
+      `turn:${batchTurnId}:1`,
+      `story:${batchStoryId}:created`,
+    ]);
+    const paged: string[] = [];
+    let cursor: string | null = null;
+    for (let guard = 0; guard < 10; guard++) {
+      const url: string = cursor
+        ? `${timeline}?limit=2&before=${encodeURIComponent(cursor)}`
+        : `${timeline}?limit=2`;
+      const next = await app.inject({ method: "GET", url, headers: viewer() });
+      expect(next.statusCode, next.body).toBe(200);
+      paged.push(...next.json().entries.map((entry: { id: string }) => entry.id));
+      cursor = next.json().next_cursor;
+      if (!cursor) break;
+    }
+    expect(paged).toEqual(expected);
+
+    // Cursors issued before this change carry three fraction digits and still work.
+    const legacy = Buffer.from(
+      JSON.stringify({ at: "2026-09-12T11:01:00.000Z", id: `turn:${batchTurnId}:4` }),
+    ).toString("base64url");
+    const resumed = await app.inject({
+      method: "GET",
+      url: `${timeline}?limit=50&before=${legacy}`,
+      headers: viewer(),
+    });
+    expect(resumed.statusCode, resumed.body).toBe(200);
+    expect(resumed.json().entries.map((entry: { id: string }) => entry.id)).toEqual(
+      expected.slice(1),
+    );
+
+    // The route refuses these itself, not through a database error.
+    for (const at of ["2026-02-30T00:00:00.000000Z", "0000-01-01T00:00:00.000000Z"]) {
+      const bad = Buffer.from(JSON.stringify({ at, id: "x" })).toString("base64url");
+      const invalid = await app.inject({
+        method: "GET",
+        url: `${timeline}?before=${bad}`,
+        headers: viewer(),
+      });
+      expect(invalid.statusCode, at).toBe(400);
+      expect(invalid.json().error.code, at).toBe("timeline_cursor_invalid");
+    }
+  });
+
   it("omits bounded evidence from the bundle only when asked", async () => {
     const full = await app.inject({ method: "GET", url: base(), headers: viewer() });
     expect(full.statusCode).toBe(200);
