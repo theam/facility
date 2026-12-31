@@ -562,7 +562,11 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
           draft: false,
           html_url: "https://github.com/acme/app/pull/23",
           user: { login: "maintainer" },
-          head: { ref: "facility/mirror", sha: "a".repeat(40) },
+          head: {
+            ref: "facility/mirror",
+            repo: { full_name: `acme/app-${suffix}` },
+            sha: "a".repeat(40),
+          },
           base: { ref: "main" },
           created_at: "2026-09-01T12:00:00Z",
           updated_at: "2026-09-01T12:00:00Z",
@@ -591,7 +595,11 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
           state: "open",
           draft: false,
           html_url: "https://github.com/acme/app/pull/23",
-          head: { ref: "facility/mirror", sha: "a".repeat(40) },
+          head: {
+            ref: "facility/mirror",
+            repo: { full_name: `acme/app-${suffix}` },
+            sha: "a".repeat(40),
+          },
           base: { ref: "main" },
         },
         review: {
@@ -837,7 +845,11 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
                 draft: false,
                 html_url: "https://github.com/acme/app/pull/23",
                 user: { login: "maintainer" },
-                head: { ref: "facility/mirror", sha: externalSha },
+                head: {
+                  ref: "facility/mirror",
+                  repo: { full_name: `acme/app-${suffix}` },
+                  sha: externalSha,
+                },
                 base: { ref: "main" },
                 updated_at: "2026-09-03T10:00:00Z",
               },
@@ -1006,6 +1018,100 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
     expect(ciRequests()).toBe(4);
   });
 
+  it("keeps fork and unknown heads out of local story evidence across mirror reads", async () => {
+    const mirror = new GithubMirrorService(db, async () => {
+      throw new Error("unexpected GitHub request");
+    });
+    const repository = { full_name: `acme/app-${suffix}` };
+    const number = 863;
+    const branch = "local/work";
+    const id = newId("story");
+    await db.insert(stories).values({
+      id,
+      orgId,
+      projectId,
+      repositoryId,
+      provider: "github",
+      externalId: "issue:863",
+      title: "Local work",
+      status: "working",
+      branch,
+      createdBy: { type: "user", id: "maintainer" },
+    });
+    const pull = {
+      number,
+      title: "Changes",
+      body: "Closes #863",
+      html_url: "https://github.com/acme/app/pull/863",
+      base: { ref: "main" },
+      head: { ref: branch, sha: "a".repeat(40), repo: { id: 99, full_name: "other/app" } },
+    };
+    await mirror.handleWebhook({
+      id: randomUUID(),
+      orgId,
+      eventType: "pull_request",
+      payload: { repository, pull_request: pull },
+    });
+    const [saved] = await db
+      .select()
+      .from(githubPullRequests)
+      .where(
+        and(
+          eq(githubPullRequests.repositoryId, repositoryId),
+          eq(githubPullRequests.number, number),
+        ),
+      );
+    expect(saved).toMatchObject({ headRepository: "other/app", headRepositoryId: 99 });
+    // A check only carries the PR number. Its branch comes from the stored mirror.
+    await mirror.handleWebhook({
+      id: randomUUID(),
+      orgId,
+      eventType: "check_run",
+      payload: {
+        repository,
+        check_run: {
+          id: 1863,
+          name: "build",
+          status: "in_progress",
+          head_sha: "b".repeat(40),
+          pull_requests: [{ number }],
+        },
+      },
+    });
+    await mirror.handleWebhook({
+      id: randomUUID(),
+      orgId,
+      eventType: "pull_request",
+      payload: {
+        repository,
+        pull_request: { ...pull, head: { ref: branch, sha: "c".repeat(40), repo: null } },
+      },
+    });
+    expect(
+      (await db.select().from(stories).where(eq(stories.id, id)))[0]?.pullRequestNumber,
+    ).toBeNull();
+    expect(
+      await db.select().from(storyEvidenceEvents).where(eq(storyEvidenceEvents.storyId, id)),
+    ).toEqual([]);
+    expect(
+      (await new ProjectBacklogService(db).getStory(orgId, projectId, id))?.pullRequest,
+    ).toBeNull();
+    expect(
+      await db
+        .select()
+        .from(storyEvidenceEvents)
+        .where(
+          and(
+            eq(storyEvidenceEvents.storyId, storyId),
+            eq(
+              storyEvidenceEvents.externalKey,
+              `pull:${repositoryId}:${number}:open:${pull.head.sha}:unknown`,
+            ),
+          ),
+        ),
+    ).toEqual([]);
+  });
+
   it("recognizes reconciled merged pull requests from merged_at without a merged boolean", async () => {
     const mirror = new GithubMirrorService(db, async () => {
       throw new Error("reconciliation is not used in this test");
@@ -1028,7 +1134,11 @@ describe("cost controls, GitHub mirror, and backlog", async () => {
           draft: false,
           html_url: "https://github.com/acme/app/pull/23",
           user: { login: "maintainer" },
-          head: { ref: "facility/mirror", sha: "a".repeat(40) },
+          head: {
+            ref: "facility/mirror",
+            repo: { full_name: `acme/app-${suffix}` },
+            sha: "a".repeat(40),
+          },
           base: { ref: "main" },
           created_at: "2026-09-01T12:00:00Z",
           updated_at: "2026-09-02T12:00:00Z",

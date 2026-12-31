@@ -14,6 +14,7 @@ import {
   workspaces,
 } from "@facility/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { isLocalHead } from "../github/head-repository.js";
 import { type BacklogRepositories, readBacklogRepositories } from "./backlog-repositories.js";
 import {
   type BacklogTracking,
@@ -279,6 +280,7 @@ export class ProjectBacklogService {
         .select({
           id: projectRepositories.id,
           owner: projectRepositories.owner,
+          githubRepositoryId: projectRepositories.githubRepositoryId,
           name: projectRepositories.name,
         })
         .from(projectRepositories)
@@ -332,6 +334,8 @@ export class ProjectBacklogService {
           draft: githubPullRequests.draft,
           author: githubPullRequests.author,
           headRef: githubPullRequests.headRef,
+          headRepository: githubPullRequests.headRepository,
+          headRepositoryId: githubPullRequests.headRepositoryId,
           htmlUrl: githubPullRequests.htmlUrl,
           closingIssues: githubPullRequests.closingIssues,
           ciState: githubPullRequests.ciState,
@@ -439,7 +443,9 @@ export class ProjectBacklogService {
       const key = `${review.repositoryId}:${review.pullNumber}`;
       reviewsByPull.set(key, [...(reviewsByPull.get(key) ?? []), review]);
     }
+    const repositories = new Map(repositoryRows.map((row) => [row.id, row]));
     const pulls = pullRows.map((pull) => ({
+      localHead: isLocalHead(repositories.get(pull.repositoryId), pull),
       ...pull,
       key: `${pull.repositoryId}:${pull.number}`,
       summary: {
@@ -504,12 +510,14 @@ export class ProjectBacklogService {
           (story.provider === "github" && story.externalId.startsWith("pull-request:")
             ? story.externalId === `pull-request:${pull.number}`
             : story.pullRequestNumber === pull.number ||
-              (story.branch !== null && pull.headRef === story.branch)),
+              (pull.localHead && story.branch !== null && pull.headRef === story.branch)),
       );
     const pullsForIssue = (issue: (typeof issueRows)[number]) =>
       pulls.filter(
         (pull) =>
-          pull.repositoryId === issue.repositoryId && pull.closingIssues.includes(issue.number),
+          pull.localHead &&
+          pull.repositoryId === issue.repositoryId &&
+          pull.closingIssues.includes(issue.number),
       );
 
     const items: BacklogItem[] = [];

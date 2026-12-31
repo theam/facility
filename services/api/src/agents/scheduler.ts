@@ -1,5 +1,5 @@
 import { agentSchedules, type FacilityDb, projects, turns } from "@facility/db";
-import cronParser from "cron-parser";
+import { CronExpressionParser } from "cron-parser";
 import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import type { StoryWorkspaceService } from "../stories/service.js";
 import { readWorkflowPolicy } from "../stories/workflow-policy.js";
@@ -232,5 +232,5 @@ export class AgentScheduler {
 }
 
 export function nextOccurrence(cron: string, timezone: string, from: Date) {
-  return cronParser.parseExpression(cron, { currentDate: from, tz: timezone }).next().toDate();
+  return CronExpressionParser.parse(cron, { currentDate: from, tz: timezone }).next().toDate();
 }

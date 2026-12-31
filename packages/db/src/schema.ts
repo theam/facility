@@ -408,6 +408,8 @@ export const githubPullRequests = pgTable(
     draft: boolean("draft").notNull().default(false),
     author: text("author"),
     headRef: text("head_ref").notNull(),
+    headRepository: text("head_repository"),
+    headRepositoryId: bigint("head_repository_id", { mode: "number" }),
     headSha: text("head_sha").notNull(),
     baseRef: text("base_ref").notNull(),
     htmlUrl: text("html_url").notNull(),
