@@ -18,6 +18,7 @@ import {
   projectBudgets,
   projectRepositories,
   projects,
+  reconciliationCursors,
   roles,
   stories,
   storyDeliveryPullRequests,
@@ -60,7 +61,11 @@ import {
 } from "../src/turns/followup.js";
 import { TurnGitEvidenceService } from "../src/turns/git-evidence.js";
 import { LiveTurnEvents } from "../src/turns/live-events.js";
-import { recoverInterruptedTurns, recoverQueuedTurns } from "../src/worker.js";
+import {
+  recoverInterruptedTurns,
+  recoverPendingMessages,
+  recoverQueuedTurns,
+} from "../src/worker.js";
 import { FakeWorkspaceRuntime } from "../src/workspaces/fake.js";
 import {
   ProjectEnvironmentService,
@@ -1632,6 +1637,225 @@ Review the request.
       ],
     });
   });
+
+  async function strandMessage(settled: "succeeded" | "failed" | "canceled" = "succeeded") {
+    const first = await startAdmissionStory();
+    const { message } = await storiesService.queueMessage({
+      orgId,
+      projectId,
+      storyId: first.storyId,
+      body: "Then review the branch.",
+      dedupeKey: randomUUID(),
+      agent: reviewer,
+      actor: { type: "user", id: "user_test" },
+      trigger: { type: "manual" },
+    });
+    if (settled === "failed") engine.failNextRun = true;
+    if (settled === "canceled")
+      engine.beforeNextRun = async () => {
+        await storiesService.cancelTurn({ ...first, actor: { type: "user", id: "user_test" } });
+        throw new Error("canceled");
+      };
+    // The worker is gone after the turn settles and before it promotes the next message.
+    const promotion = vi
+      .spyOn(dispatcher, "activateQueuedSuccessor")
+      .mockResolvedValueOnce(undefined);
+    try {
+      await expect(dispatcher.dispatch(first)).resolves.toMatchObject({ state: settled });
+      expect(promotion).toHaveBeenCalledOnce();
+    } finally {
+      promotion.mockRestore();
+    }
+    return { orgId, projectId, storyId: first.storyId, messageId: message.id };
+  }
+
+  /** Starts the next sweep at the given story, whatever other tests left waiting. */
+  async function startSweepAt(storyId: string) {
+    const cursor = { name: "pending-messages", lastId: storyId.slice(0, -1) };
+    await db
+      .insert(reconciliationCursors)
+      .values(cursor)
+      .onConflictDoUpdate({ target: reconciliationCursors.name, set: cursor });
+  }
+
+  /** Promotes only the given story; the others belong to other tests. */
+  async function sweepPendingMessages(
+    storyId: string,
+    activate = (scope: { orgId: string; projectId: string; storyId: string }) =>
+      dispatcher.activateQueuedStorySuccessor(scope) as Promise<unknown>,
+  ) {
+    await startSweepAt(storyId);
+    const seen: string[] = [];
+    await recoverPendingMessages(db, async (scope) => {
+      seen.push(scope.storyId);
+      if (scope.storyId === storyId) await activate(scope);
+    });
+    return seen;
+  }
+
+  const activeTurns = async (storyId: string) =>
+    (await storiesService.get(orgId, projectId, storyId)).turns.filter((turn) =>
+      ["queued", "running"].includes(turn.state),
+    );
+
+  it.each([
+    "succeeded",
+    "failed",
+    "canceled",
+  ] as const)("promotes the next message after a worker dies behind a %s turn", async (settled) => {
+    const stranded = await strandMessage(settled);
+    // The older sweeps read queued and running turns, and this story has neither.
+    await recoverInterruptedTurns(db, storiesService);
+    await recoverQueuedTurns(db, async () => undefined);
+    expect(await activeTurns(stranded.storyId)).toEqual([]);
+
+    await sweepPendingMessages(stranded.storyId);
+
+    const [next] = await activeTurns(stranded.storyId);
+    expect(next).toMatchObject({ state: "queued", agentName: reviewer.name });
+    const [message] = await db
+      .select()
+      .from(storyMessages)
+      .where(eq(storyMessages.id, stranded.messageId));
+    expect(message?.turnId).toBe(next?.id);
+    expect(queuedTurns.filter((id) => id === next?.id)).toHaveLength(1);
+    expect(await sweepPendingMessages(stranded.storyId)).not.toContain(stranded.storyId);
+    await expect(
+      dispatcher.dispatch({ orgId, projectId, turnId: next?.id ?? "" }),
+    ).resolves.toMatchObject({ state: "succeeded" });
+    expect(await sweepPendingMessages(stranded.storyId)).not.toContain(stranded.storyId);
+  }, 15_000);
+
+  it("starts one turn when several workers recover the same message", async () => {
+    const { storyId } = await strandMessage();
+    const promote = () => dispatcher.activateQueuedStorySuccessor({ orgId, projectId, storyId });
+    await sweepPendingMessages(storyId, () => Promise.all([promote(), promote(), promote()]));
+    expect(await activeTurns(storyId)).toHaveLength(1);
+    expect((await storiesService.get(orgId, projectId, storyId)).attention).toEqual([]);
+  }, 15_000);
+
+  it("reports a message it cannot promote once and keeps recovering other stories", async () => {
+    const broken = await strandMessage();
+    const healthy = await strandMessage();
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await startSweepAt(broken.storyId);
+      await recoverPendingMessages(db, async (scope) => {
+        if (scope.storyId === broken.storyId) throw new Error("database unavailable");
+        if (scope.storyId === healthy.storyId) await dispatcher.activateQueuedStorySuccessor(scope);
+      });
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(broken.storyId));
+    } finally {
+      log.mockRestore();
+    }
+    expect(await activeTurns(healthy.storyId)).toHaveLength(1);
+
+    await db
+      .update(storyMessages)
+      .set({ requestedAgentName: "removed-agent" })
+      .where(eq(storyMessages.id, broken.messageId));
+    await sweepPendingMessages(broken.storyId);
+    expect(await sweepPendingMessages(broken.storyId)).not.toContain(broken.storyId);
+    expect((await storiesService.get(orgId, projectId, broken.storyId)).attention).toEqual([
+      expect.objectContaining({ kind: "queued_turn_dispatch_error", status: "open" }),
+    ]);
+  }, 15_000);
+
+  it("waits for a canceled agent to stop before starting the next message", async () => {
+    const first = await startAdmissionStory();
+    await storiesService.queueMessage({
+      orgId,
+      projectId,
+      storyId: first.storyId,
+      body: "Then review the branch.",
+      dedupeKey: randomUUID(),
+      agent: reviewer,
+      actor: { type: "user", id: "user_test" },
+      trigger: { type: "manual" },
+    });
+    let seenWhileRunning: string[] = [];
+    engine.beforeNextRun = async () => {
+      await storiesService.cancelTurn({ ...first, actor: { type: "user", id: "user_test" } });
+      seenWhileRunning = await sweepPendingMessages(first.storyId);
+    };
+    await expect(dispatcher.dispatch(first)).resolves.toMatchObject({ state: "canceled" });
+    expect(seenWhileRunning).not.toContain(first.storyId);
+    expect(await activeTurns(first.storyId)).toHaveLength(1);
+  }, 15_000);
+
+  it("recovers only stories that are open, idle and recently active", async () => {
+    const { storyId, messageId } = await strandMessage();
+    const ignore = async () => undefined;
+    const eligible = async () => (await sweepPendingMessages(storyId, ignore)).includes(storyId);
+    const story = (values: Partial<typeof stories.$inferInsert>) =>
+      db.update(stories).set(values).where(eq(stories.id, storyId));
+    const project = (status: string) =>
+      db.update(projects).set({ status }).where(eq(projects.id, projectId));
+    const ended = (hoursAgo: number) =>
+      db
+        .update(turns)
+        .set({ endedAt: new Date(Date.now() - hoursAgo * 3_600_000) })
+        .where(eq(turns.storyId, storyId));
+    // How long the message waited does not matter, only how long the story has been idle.
+    await db
+      .update(storyMessages)
+      .set({ createdAt: new Date(Date.now() - 72 * 3_600_000) })
+      .where(eq(storyMessages.id, messageId));
+    expect(await eligible()).toBe(true);
+
+    await story({ archivedAt: new Date() });
+    expect(await eligible()).toBe(false);
+    await story({ archivedAt: null, deletedAt: new Date() });
+    expect(await eligible()).toBe(false);
+    await story({ deletedAt: null });
+    try {
+      await project("archived");
+      expect(await eligible()).toBe(false);
+    } finally {
+      await project("active");
+    }
+    await ended(25);
+    expect(await eligible()).toBe(false);
+    await ended(23);
+    expect(await eligible()).toBe(true);
+
+    const notice = await storiesService.flagAttention({
+      orgId,
+      projectId,
+      storyId,
+      kind: "queued_turn_dispatch_error",
+      title: "Could not dispatch",
+      detail: "Synthetic",
+    });
+    expect(await eligible()).toBe(false);
+    await db
+      .update(attentionItems)
+      .set({ status: "resolved" })
+      .where(eq(attentionItems.id, notice.id));
+    expect(await eligible()).toBe(true);
+
+    for (const state of ["queued", "running"] as const) {
+      await db.update(turns).set({ state }).where(eq(turns.storyId, storyId));
+      expect(await eligible()).toBe(false);
+    }
+
+    // A turn canceled before it started never had an agent, so no turn.canceled event will come.
+    await db
+      .update(turns)
+      .set({ state: "canceled", startedAt: null })
+      .where(eq(turns.storyId, storyId));
+    expect(await eligible()).toBe(true);
+    await db.update(turns).set({ startedAt: new Date() }).where(eq(turns.storyId, storyId));
+    expect(await eligible()).toBe(false);
+    // An old unconfirmed cancellation does not hold a story that has been active since.
+    const [canceled] = await db.select().from(turns).where(eq(turns.storyId, storyId));
+    if (!canceled) throw new Error("expected the canceled turn");
+    await ended(25);
+    await db
+      .insert(turns)
+      .values({ ...canceled, id: newId("turn"), state: "succeeded", endedAt: new Date() });
+    expect(await eligible()).toBe(true);
+  }, 15_000);
 
   it("closes a stale running turn, preserves partial work, and makes it retryable", async () => {
     const started = await storiesService.start({

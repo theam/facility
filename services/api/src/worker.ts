@@ -1,5 +1,29 @@
-import { budgetReservations, createDb, type FacilityDb, turns, turnUsage } from "@facility/db";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or } from "drizzle-orm";
+import {
+  attentionItems,
+  budgetReservations,
+  createDb,
+  type FacilityDb,
+  projects,
+  stories,
+  storyMessages,
+  turnEvents,
+  turns,
+  turnUsage,
+} from "@facility/db";
+import {
+  and,
+  asc,
+  eq,
+  exists,
+  gt,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  notExists,
+  or,
+} from "drizzle-orm";
 import PgBoss from "pg-boss";
 import pino from "pino";
 import { readConfig } from "./config.js";
@@ -17,6 +41,7 @@ import { FOLLOWUP_TRIGGER } from "./turns/followup.js";
 import { ecsTaskProtection, WorkerTurnGuard } from "./worker-task-protection.js";
 
 const TURN_LEASE_TIMEOUT_MS = 2 * 60 * 1_000;
+const PENDING_MESSAGE_RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 export async function startWorker() {
   const config = readConfig();
@@ -76,6 +101,9 @@ export async function startWorker() {
   const queuedAtStartup = await recoverQueuedTurns(db, (queue, data, options) =>
     boss.send(queue, data, options ?? {}),
   );
+  const pendingMessagesAtStartup = await recoverPendingMessages(db, (story) =>
+    storyDomain.dispatcher.activateQueuedStorySuccessor(story),
+  );
   await storyDomain.consultations.recover();
   await recoverPendingConsultations(storyDomain.consultations, (queue, data) =>
     boss.send(queue, data),
@@ -85,9 +113,13 @@ export async function startWorker() {
   const recoveredPreviewsAtStartup = await storyDomain.previewConvergence.recover();
   await storyDomain.reviewCycles.recover();
   const recoveredCompletionAtStartup = await storyDomain.completion.recover();
-  if (interruptedAtStartup > 0 || queuedAtStartup > 0) {
+  if (interruptedAtStartup > 0 || queuedAtStartup > 0 || pendingMessagesAtStartup > 0) {
     logger.info(
-      { interruptedTurns: interruptedAtStartup, queuedTurns: queuedAtStartup },
+      {
+        interruptedTurns: interruptedAtStartup,
+        queuedTurns: queuedAtStartup,
+        pendingMessages: pendingMessagesAtStartup,
+      },
       "recovered durable turns at startup",
     );
   }
@@ -198,6 +230,9 @@ export async function startWorker() {
         const recoveredTurns = await recoverQueuedTurns(db, (name, payload, options) =>
           boss.send(name, payload, options ?? {}),
         );
+        const pendingMessages = await recoverPendingMessages(db, (story) =>
+          storyDomain.dispatcher.activateQueuedStorySuccessor(story),
+        );
         const suspendedWorkspaces = await storyDomain.stories.suspendFailedWorkspaces();
         const recoveredConsultations = await storyDomain.consultations.recover();
         const pendingConsultations = await recoverPendingConsultations(
@@ -216,6 +251,7 @@ export async function startWorker() {
           ...(await storyDomain.scheduler.tick()),
           interruptedTurns,
           recoveredTurns,
+          pendingMessages,
           suspendedWorkspaces,
           pendingTitles,
           recoveredConsultations,
@@ -316,6 +352,115 @@ export async function recoverQueuedTurns(
     else await enqueue("turns.dispatch", payload);
   }
   return queued.length;
+}
+
+/**
+ * A turn settles before its successor is promoted. If the worker stops in between,
+ * the story has a pending message but no turn, so no other sweep can see it.
+ */
+export async function recoverPendingMessages(
+  db: FacilityDb,
+  activate: (story: { orgId: string; projectId: string; storyId: string }) => Promise<unknown>,
+  now = new Date(),
+) {
+  // Without a bound, an upgrade would start paid work in every story stranded long ago.
+  const settledSince = new Date(now.getTime() - PENDING_MESSAGE_RECOVERY_WINDOW_MS);
+  const stranded = await reconciliationPage(db, "pending-messages", (tx, after) =>
+    tx
+      .select({ id: stories.id, orgId: stories.orgId, projectId: stories.projectId })
+      .from(stories)
+      .innerJoin(
+        projects,
+        and(eq(projects.id, stories.projectId), eq(projects.orgId, stories.orgId)),
+      )
+      .where(
+        and(
+          after ? gt(stories.id, after) : undefined,
+          eq(projects.status, "active"),
+          isNull(stories.archivedAt),
+          isNull(stories.deletedAt),
+          exists(
+            tx
+              .select({ id: storyMessages.id })
+              .from(storyMessages)
+              .where(
+                and(
+                  eq(storyMessages.orgId, stories.orgId),
+                  eq(storyMessages.storyId, stories.id),
+                  isNull(storyMessages.turnId),
+                ),
+              ),
+          ),
+          exists(
+            tx
+              .select({ id: turns.id })
+              .from(turns)
+              .where(
+                and(
+                  eq(turns.orgId, stories.orgId),
+                  eq(turns.storyId, stories.id),
+                  gte(turns.endedAt, settledSince),
+                ),
+              ),
+          ),
+          notExists(
+            tx
+              .select({ id: turns.id })
+              .from(turns)
+              .where(
+                and(
+                  eq(turns.orgId, stories.orgId),
+                  eq(turns.storyId, stories.id),
+                  or(
+                    inArray(turns.state, ["queued", "running"]),
+                    // Cancellation is recorded at once, but the agent may still be writing. Its
+                    // worker adds the turn.canceled event only after the process has stopped.
+                    and(
+                      eq(turns.state, "canceled"),
+                      isNotNull(turns.startedAt),
+                      gte(turns.endedAt, settledSince),
+                      notExists(
+                        tx
+                          .select({ id: turnEvents.turnId })
+                          .from(turnEvents)
+                          .where(
+                            and(
+                              eq(turnEvents.orgId, turns.orgId),
+                              eq(turnEvents.turnId, turns.id),
+                              eq(turnEvents.type, "turn.canceled"),
+                            ),
+                          ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ),
+          // A failed promotion already asked a person to act; retrying would repeat the notice.
+          notExists(
+            tx
+              .select({ id: attentionItems.id })
+              .from(attentionItems)
+              .where(
+                and(
+                  eq(attentionItems.orgId, stories.orgId),
+                  eq(attentionItems.storyId, stories.id),
+                  eq(attentionItems.kind, "queued_turn_dispatch_error"),
+                  eq(attentionItems.status, "open"),
+                ),
+              ),
+          ),
+        ),
+      )
+      .orderBy(asc(stories.id))
+      // Promotion can read review evidence from GitHub, so keep each tick small.
+      .limit(25),
+  );
+  for (const { id: storyId, orgId, projectId } of stranded)
+    await activate({ orgId, projectId, storyId }).catch(() => {
+      console.error(JSON.stringify({ event: "message.pending_recovery_failed", storyId }));
+    });
+  return stranded.length;
 }
 
 export async function recoverInterruptedTurns(

@@ -39,8 +39,9 @@ Existing plan and pull-request delivery reviews keep their own decision controls
 | `canceled` | An authorized user canceled the active work. |
 
 Only one queued or running turn is permitted per story. Later messages remain pending in
-conversation order and are promoted after the active turn settles. Retrying creates another
-attempt; it does not erase the failed turn.
+conversation order and are promoted after the active turn settles. If the worker stops before it
+promotes the next message, a recovery sweep promotes it, as long as a turn on that story ended in
+the last 24 hours and any canceled agent is confirmed stopped. Retrying creates another attempt; it does not erase the failed turn.
 
 ## Agent progress and follow-ups
 
