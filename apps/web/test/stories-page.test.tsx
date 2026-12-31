@@ -290,6 +290,11 @@ describe("stories backlog page", () => {
       }),
     };
     expect((await render({ q: "zzz" })).text).toContain("Nothing matches these filters");
+    mocks.backlog = { ok: true, data: backlog([]) };
+    const noMatch = (await render({ q: "zzz" })).text;
+    expect(noMatch).toContain("Nothing matches these filters");
+    expect(noMatch).toContain("Show all open work");
+    expect(noMatch).not.toContain("No work here yet");
     mocks.backlog = { ok: false, status: 500, offline: false, message: "boom" };
     expect((await render()).text).toContain("Couldn't load the backlog — boom");
     mocks.backlog = { ok: false, status: 0, offline: true, message: "down" };
