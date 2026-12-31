@@ -169,12 +169,19 @@ export class DockerWorkspaceRuntime implements WorkspaceRuntime {
     });
     const stdout = new PassThrough();
     const stderr = new PassThrough();
-    stdout.on("data", (chunk: Buffer) =>
-      command.onOutput?.({ stream: "stdout", data: chunk.toString("utf8") }),
-    );
-    stderr.on("data", (chunk: Buffer) =>
-      command.onOutput?.({ stream: "stderr", data: chunk.toString("utf8") }),
-    );
+    let outputFailure = undefined as { error: unknown } | undefined;
+    const deliver = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
+      if (outputFailure) return;
+      try {
+        command.onOutput?.({ stream, data: chunk.toString("utf8") });
+      } catch (error) {
+        // A throw from this stream listener would be uncaught and end the process.
+        outputFailure = { error };
+        void this.terminateExecution(container, execution).catch(() => undefined);
+      }
+    };
+    stdout.on("data", deliver("stdout"));
+    stderr.on("data", deliver("stderr"));
     const stdoutPromise = readableToString(stdout);
     const stderrPromise = readableToString(stderr);
     this.docker.modem.demuxStream(stream, stdout, stderr);
@@ -205,6 +212,7 @@ export class DockerWorkspaceRuntime implements WorkspaceRuntime {
         stderrPromise,
         execution.inspect(),
       ]);
+      if (outputFailure) throw outputFailure.error;
       if (canceled) {
         throw new WorkspaceRuntimeError(
           "workspace_command_canceled",

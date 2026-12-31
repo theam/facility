@@ -149,6 +149,29 @@ describe("WorkspaceRuntime", () => {
     expect(await runtime.read(workspace, "cancellation-marker")).toBe("before");
   });
 
+  it.each([
+    ["stdout", "echo output"],
+    ["stderr", "echo output >&2"],
+  ])("rejects the command when its %s handler throws", async (_stream, print) => {
+    const { runtime, workspace } = await fixture();
+    const failure = new Error("Output consumer failed");
+    let deliveries = 0;
+    await expect(
+      runtime.exec(workspace, {
+        command: "sh",
+        args: ["-c", `${print}; exec sleep 30`],
+        onOutput: () => {
+          deliveries += 1;
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    expect(deliveries).toBe(1);
+    await expect(
+      runtime.exec(workspace, { command: "printf", args: ["usable"] }),
+    ).resolves.toMatchObject({ exitCode: 0, stdout: "usable" });
+  });
+
   it("rejects path escapes and malformed or ambiguous exposed ports", async () => {
     const { runtime, workspace } = await fixture();
     await expect(

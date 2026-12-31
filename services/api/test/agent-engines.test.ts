@@ -340,6 +340,33 @@ describe("native agent engines", () => {
     ).rejects.toMatchObject({ code: "agent_engine_failed", message: "auth failed" });
   });
 
+  it("fails the run, not the process, when the CLI prints a line that is not JSON", async () => {
+    const root = await mkdtemp(join(tmpdir(), "facility-engine-output-"));
+    roots.push(root);
+    const runtime = new FakeWorkspaceRuntime(join(root, "workspaces"));
+    const created = await runtime.create({
+      id: "ws_1234567890abcdef",
+      image: "facility-runner:test",
+    });
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "claude"), "#!/bin/sh\necho 'a plain text line'\n");
+    await chmod(join(bin, "claude"), 0o755);
+    await expect(
+      new ClaudeCodeEngine(runtime).run({
+        turnId: "turn_plain_text",
+        manifest: manifest("claude_code"),
+        workspace: created,
+        prompt: "work",
+        cwd: ".",
+        environment: { PATH: `${bin}:${process.env.PATH}` },
+      }),
+    ).rejects.toMatchObject({
+      code: "agent_observation_failed",
+      message: expect.stringContaining("agent CLI emitted invalid JSONL"),
+    });
+  });
+
   it("classifies an invalid native session separately so dispatch can recover", async () => {
     const runtime = new EngineRuntime({
       exitCode: 1,

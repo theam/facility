@@ -89,6 +89,35 @@ describe.skipIf(!enabled)("DockerWorkspaceRuntime integration", () => {
       await runtime.destroy(workspace);
     }
   }, 120_000);
+  it("rejects a command whose output handler throws and keeps the workspace usable", async () => {
+    const runtime = new DockerWorkspaceRuntime(new Docker());
+    const workspace = await runtime.create({
+      id: `ws_${randomBytes(12).toString("hex")}`,
+      image: process.env.FACILITY_WORKSPACE_TEST_IMAGE ?? "facility-runner:serialized",
+    });
+    try {
+      for (const print of ["echo output", "echo output >&2"]) {
+        const failure = new Error("Output consumer failed");
+        const onOutput = vi.fn(() => {
+          throw failure;
+        });
+        await expect(
+          runtime.exec(workspace, {
+            command: "sh",
+            args: ["-c", `${print}; sleep 0.2; ${print}`],
+            onOutput,
+          }),
+        ).rejects.toBe(failure);
+        expect(onOutput).toHaveBeenCalledOnce();
+      }
+      await expect(
+        runtime.exec(workspace, { command: "printf", args: ["usable"] }),
+      ).resolves.toMatchObject({ exitCode: 0, stdout: "usable" });
+    } finally {
+      await runtime.destroy(workspace);
+    }
+  }, 180_000);
+
   it("renews Git and gh credentials in an existing runner without replacing its volume", async () => {
     const runtime = new DockerWorkspaceRuntime(new Docker());
     const workspace = await runtime.create({
