@@ -406,7 +406,14 @@ environment:
         runtime,
         `file://${remotes}`,
         (_projectId, name) => (name === "FACILITY_DISPATCH_SECRET" ? "project-secret" : undefined),
-        async () => ({ SHORT_VALUE: "0", FLAG_VALUE: "true", QUOTED_VALUE: 'a"b' }),
+        async () => ({
+          SHORT_VALUE: "0",
+          FLAG_VALUE: "true",
+          QUOTED_VALUE: 'a"b',
+          // Declared after FACILITY_DISPATCH_SECRET and contains its value, like a
+          // password that is also part of a connection URL.
+          OVERLAPPING_URL: "postgres://app_user:project-secret@db.internal:5432/app",
+        }),
       ),
       new AgentEngineRegistry([engine]),
       new TurnGitEvidenceService(db, runtime),
@@ -1374,6 +1381,37 @@ Review the request.
       expect(current.workspace?.state).toBe("sleeping");
     } finally {
       finish.mockRestore();
+    }
+  });
+
+  it("redacts a whole secret that contains an earlier-listed secret", async () => {
+    const url = "postgres://app_user:project-secret@db.internal:5432/app";
+    engine.outputOverride = `Connected with ${url}`;
+    try {
+      const started = await storiesService.start({
+        orgId,
+        projectId,
+        provider: "manual",
+        externalId: `overlapping-secrets-${suffix}`,
+        title: "Use the database",
+        agent: builder,
+        message: "Connect to the database",
+        messageDedupeKey: `overlapping-secrets-start-${suffix}`,
+        actor: { type: "user", id: "user_test" },
+        workspace: { image: "facility-runner:test", ports: [] },
+      });
+      if (!started.queued.turn) throw new Error("expected initial turn");
+      await expect(
+        dispatcher.dispatch({ orgId, projectId, turnId: started.queued.turn.id }),
+      ).resolves.toMatchObject({ state: "succeeded" });
+
+      const messages = await storiesService.conversation(orgId, projectId, started.story.id);
+      expect(messages.at(-1)).toMatchObject({ role: "agent", body: "Connected with [REDACTED]" });
+      const story = await storiesService.get(orgId, projectId, started.story.id);
+      expect(JSON.stringify([messages, story])).not.toContain("db.internal");
+      expect(JSON.stringify([messages, story])).not.toContain("project-secret");
+    } finally {
+      engine.outputOverride = undefined;
     }
   });
 
