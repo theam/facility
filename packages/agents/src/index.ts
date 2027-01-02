@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import cronParser from "cron-parser";
+import { CronExpressionParser } from "cron-parser";
 import { parseDocument, stringify } from "yaml";
 import { z } from "zod";
 
@@ -25,7 +25,7 @@ const ScheduleTrigger = z
   .strict()
   .superRefine((trigger, context) => {
     try {
-      cronParser.parseExpression(trigger.cron, { tz: trigger.timezone });
+      CronExpressionParser.parse(trigger.cron, { tz: trigger.timezone });
     } catch (error) {
       context.addIssue({
         code: "custom",

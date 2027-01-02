@@ -11,6 +11,11 @@ import {
 } from "@facility/db";
 import { and, desc, eq, isNotNull, isNull, ne, or } from "drizzle-orm";
 import type { GithubClientFactory } from "../github/client.js";
+import {
+  githubHeadRepository,
+  type HeadRepositoryTarget,
+  isLocalHead,
+} from "../github/head-repository.js";
 import type { GithubMirrorService } from "../github/mirror.js";
 import {
   type GithubRepositoryBinding,
@@ -225,25 +230,30 @@ export class GithubAgentTriggerService {
         }
       : undefined;
 
+    const localBranch = localEventBranch(event, {
+      owner,
+      name,
+      githubRepositoryId: project.githubRepositoryId,
+    });
     if (isMergedPullRequest(event)) {
       const merged = await this.markMerged(
         project.id,
         project.repositoryId,
         event,
+        localBranch,
         expectedGithubBinding,
       );
       return { matched: 0, queued: 0, merged };
     }
 
-    const eventIdentity = storyIdentity(event);
+    const eventIdentity = storyIdentity(event, localBranch);
     if (!eventIdentity) return { matched: 0, queued: 0, merged: 0 };
-    const safeEventBranch = safeBranch(eventIdentity.branch);
     const linkedStory = await this.findLinkedStory(
       event.orgId,
       project.id,
       project.repositoryId,
       eventIdentity.pullRequestNumber,
-      safeEventBranch,
+      localBranch,
     );
     if (linkedStory && eventIdentity.pullRequestNumber) {
       await this.storiesService.associatePullRequest({
@@ -253,7 +263,7 @@ export class GithubAgentTriggerService {
         storyId: linkedStory.id,
         pullRequestNumber: eventIdentity.pullRequestNumber,
         pullRequestUrl: eventIdentity.pullRequestUrl,
-        branch: safeEventBranch,
+        branch: localBranch,
       });
     }
     const requiresHumanPermission =
@@ -331,13 +341,13 @@ export class GithubAgentTriggerService {
           provider: linkedStory.provider as "github" | "manual" | "schedule",
           externalId: linkedStory.externalId,
           title: linkedStory.title,
-          branch: linkedStory.branch ?? safeEventBranch,
+          branch: linkedStory.branch ?? localBranch,
         }
       : {
           provider: "github" as const,
           externalId: eventIdentity.externalId,
           title: eventIdentity.title,
-          branch: safeEventBranch,
+          branch: localBranch,
         };
     const projectManifest = await this.projectManifests.load(event.orgId, project.id);
     let queued = 0;
@@ -366,7 +376,7 @@ export class GithubAgentTriggerService {
           storyId: result.story.id,
           pullRequestNumber: eventIdentity.pullRequestNumber,
           pullRequestUrl: eventIdentity.pullRequestUrl,
-          branch: safeEventBranch,
+          branch: localBranch,
         });
       }
       if (result.queued.created) queued += 1;
@@ -394,18 +404,18 @@ export class GithubAgentTriggerService {
     projectId: string,
     repositoryId: string,
     event: GithubEvent,
+    localBranch: string | undefined,
     expectedGithubBinding?: GithubRepositoryBinding,
   ) {
     const pullRequest = object(event.payload.pull_request);
     const number = numberValue(pullRequest.number);
-    const branch = string(object(pullRequest.head).ref);
-    if (!number || !branch) return 0;
+    if (!number) return 0;
     const story = await this.findLinkedStory(
       event.orgId,
       projectId,
       repositoryId,
       number,
-      safeBranch(branch),
+      localBranch,
     );
     if (!story || story.deletedAt) return 0;
     await this.storiesService.markMerged({
@@ -415,7 +425,7 @@ export class GithubAgentTriggerService {
       storyId: story.id,
       pullRequestNumber: number,
       pullRequestUrl: string(pullRequest.html_url) ?? "",
-      branch,
+      branch: localBranch ?? story.branch,
     });
     return 1;
   }
@@ -488,7 +498,18 @@ function triggerMatches(
   return true;
 }
 
-function storyIdentity(event: GithubEvent) {
+function localEventBranch(event: GithubEvent, repository: HeadRepositoryTarget) {
+  const pullHead = object(object(event.payload.pull_request).head);
+  const source =
+    event.eventType === "workflow_run" || event.eventType === "check_suite"
+      ? object(event.payload[event.eventType])
+      : undefined;
+  const head = githubHeadRepository(source ? source.head_repository : pullHead.repo);
+  if (!isLocalHead(repository, head)) return undefined;
+  return safeBranch(string(source ? source.head_branch : pullHead.ref));
+}
+
+function storyIdentity(event: GithubEvent, branch: string | undefined) {
   const issue = object(event.payload.issue);
   const pullRequest = object(event.payload.pull_request);
   const issueNumber = numberValue(issue.number);
@@ -501,7 +522,6 @@ function storyIdentity(event: GithubEvent) {
       externalId: `${isPullRequest ? "pull-request" : "issue"}:${issueNumber}`,
       title:
         string(issue.title) ?? `GitHub ${isPullRequest ? "pull request" : "issue"} #${issueNumber}`,
-      branch: isPullRequest ? string(object(pullRequest.head).ref) : undefined,
       pullRequestNumber: isPullRequest ? issueNumber : undefined,
       pullRequestUrl: isPullRequest ? string(object(issue.pull_request).html_url) : undefined,
     };
@@ -510,19 +530,13 @@ function storyIdentity(event: GithubEvent) {
     return {
       externalId: `pull-request:${pullRequestNumber}`,
       title: string(pullRequest.title) ?? `GitHub pull request #${pullRequestNumber}`,
-      branch:
-        string(object(pullRequest.head).ref) ??
-        string(object(event.payload.workflow_run).head_branch) ??
-        string(object(event.payload.check_suite).head_branch),
       pullRequestNumber,
       pullRequestUrl: string(pullRequest.html_url),
     };
   }
-  const branch =
-    string(object(event.payload.workflow_run).head_branch) ??
-    string(object(event.payload.check_suite).head_branch);
-  if (!branch) return undefined;
-  return { externalId: `branch:${branch}`, title: `GitHub branch ${branch}`, branch };
+  if (!branch || (event.eventType !== "workflow_run" && event.eventType !== "check_suite"))
+    return undefined;
+  return { externalId: `branch:${branch}`, title: `GitHub branch ${branch}` };
 }
 
 function linkedPullRequestNumber(payload: GithubObject) {

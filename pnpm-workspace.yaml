@@ -12,7 +12,7 @@ overrides:
   "tinypool@<2.1.2": 2.1.2
   "source-map-js@>=1.0.0 <1.2.2": 1.2.2
   "compression@<1.8.2": 1.8.2
-  "postcss-selector-parser@<7.1.6": 7.1.6
+  "postcss-selector-parser@<7.1.8": 7.1.8
   "prosemirror-view@<1.42.3": 1.42.3
   # Keep Vue's renderer/compiler/runtime on its coordinated patch release.
   "vue@>=3.0.0 <3.5.42": 3.5.42
@@ -37,8 +37,8 @@ overrides:
   "fast-uri@>=4.0.0 <4.2.3": 4.2.3
   "qs@<6.16.1": 6.16.1
   "find-my-way@<9.6.1": 9.7.0
-  "js-yaml@>=3.0.0 <3.15.2": 3.15.2
-  "js-yaml@>=4.0.0 <4.3.2": 4.3.2
+  "js-yaml@>=3.0.0 <3.15.3": 3.15.3
+  "js-yaml@>=4.0.0 <4.3.3": 4.3.3
   "sharp@<0.35.5": 0.35.5
   "shell-quote@>=1.8.4 <1.11.0": 1.11.0
   "svgo@>=3.0.0 <3.3.5": 3.3.5
@@ -50,22 +50,41 @@ overrides:
   # GHSA-rmxm-3fg6-px4f: avoid double-decoding static paths before middleware.
   # GHSA-qv5m-9pm6-hqp3, GHSA-jpvv-r467-5p4w, GHSA-4m76-xfj5-7975 and related Hono advisories.
   "@hono/node-server@<2.1.6": 2.1.6
-  "hono@<4.13.16": 4.13.16
+  "hono@<4.13.28": 4.13.28
   "ip-address@<10.7.4": 10.7.4
-  "@grpc/grpc-js@>=1.14.0 <1.14.5": 1.14.5
+  "@grpc/grpc-js@>=1.14.0 <1.14.7": 1.14.7
   "undici@>=7.0.0 <7.30.1": 7.30.1
   "undici@>=8.0.0 <8.12.2": 8.12.2
   "zod@>=4.0.0 <4.6.6": 4.6.6
-  "protobufjs@>=7.5.0 <7.6.5": 7.6.5
+  "protobufjs@>=7.5.0 <7.6.6": 7.6.6
   "webpack-dev-server@<=5.2.5": 5.2.6
-  "dompurify@<3.4.17": 3.4.17
+  "dompurify@<3.5.2": 3.5.2
   "nanoid@>=3.0.0 <3.3.18": 3.3.18
   "colord@<2.9.4": 2.9.4
   "joi@>=16.0.0 <17.13.9": 17.13.9
   "baseline-browser-mapping@>=2.0.0 <2.11.0": 2.11.0
   "follow-redirects@<1.16.2": 1.16.2
-  "vite@>=8.0.0 <8.1.6": 8.1.6
+  "vite@>=8.0.0 <8.1.7": 8.1.7
   "launch-editor@<2.14.2": 2.14.2
+
+  "webpack-dev-middleware@>=7 <7.4.6": 7.4.6
+  "http-proxy-middleware@>=2 <2.0.12": 2.0.12
+  "glob@>=13 <15.0.14": 15.0.18
+  "cross-spawn@>=7 <7.1.1": 7.1.2
+  "websocket-driver@<0.8.3": 0.8.3
+  "ws@>=7 <7.5.16": 7.5.16
+  "ws@>=8 <8.23.4": 8.23.4
+  "terser@>=5 <5.51.3": 5.51.4
+  "semver@>=6 <6.3.2": 6.3.2
+  "semver@>=7 <7.8.6": 7.8.6
+  "koa@>=3 <3.3.1": 3.3.1
+  "css-what@<8.1.0": 8.1.0
+  "domutils@<4.1.0": 4.1.2
+  "parse5@<8.1.1": 8.1.1
+  # The pg-boss 10 timekeeper patch uses the v5 parser API without changing queue storage.
+  "pg-boss@10.4.2>cron-parser": 5.12.1
+  # Both docs consumers load the minifier with require() on Node 22.13+.
+  "html-minifier-terser": "npm:html-minifier@5.7.0"
 
 # Postinstall build-script allowlist — nothing builds unless named here.
 allowBuilds:
@@ -80,37 +99,21 @@ allowBuilds:
   protobufjs: false
   ssh2: false
 
-# The advisory database still flags brace-expansion 1.x/2.x for GHSA-mh99-v99m-4gvg,
-# although the patched legacy versions above contain the bounded-expansion backport. Keep this temporary
-# ignore only while those patched legacy lines are required by the current dependency graph.
 # image-size has no upstream fixed release for its zero-length ICNS/HEIF/JXL loops.
 # The local patch adds progress guards, covered by dependencies-security.test.mjs.
 auditConfig:
   ignoreGhsas:
-    - GHSA-mh99-v99m-4gvg
     - GHSA-w3rx-r6r6-pgpr
     - GHSA-5p2g-fcmc-qvqq
-    # Temporary accepted risk: docs tooling uses braces 3.0.3; no official fix.
-    # Owner: @alvaroloes; human review by 2026-10-13 (not an automatic expiry).
-    # Remove after an official fix/advisory resolution: https://github.com/theam/facility/issues/450
-    - GHSA-vfj7-8cjw-p6xm
-    # Temporary accepted risk: these moderate advisories are fixed only in the
-    # glob 14 and minimatch 11 majors, outside the ranges that @fastify/static 10,
-    # serve-handler 6 and Redocly openapi-core 1 declare. Swagger UI's wildcard
-    # @fastify/static never runs glob, which would get no abort signal anyway; no
-    # caller passes minimatch an untrusted pattern, and minimatch 3/5 lack the
-    # affected preprocessing. current-security-floors.test.mjs pins the consumers.
-    # Owner: @javiertoledo; human review by 2026-11-17 (not an automatic expiry).
-    # Remove once the consumers accept patched releases: https://github.com/theam/facility/issues/530
-    - GHSA-3g3m-2fjr-6pw4
-    - GHSA-g3hv-75wg-m249
 
 minimumReleaseAgeExclude:
   - '@vercel/sandbox@3.0.0'
 
 patchedDependencies:
+  pg-boss@10.4.2: patches/pg-boss@10.4.2.patch
+  html-minifier@5.7.0: patches/html-minifier@5.7.0.patch
   image-size@2.0.2: patches/image-size@2.0.2.patch
-  js-yaml@3.15.2: patches/js-yaml@3.15.2.patch
+  js-yaml@3.15.3: patches/js-yaml@3.15.3.patch
 
 # Filtered production-image installs intentionally omit the docs-only patched
 # dependency. Keep full repository installs strict and open this exception only

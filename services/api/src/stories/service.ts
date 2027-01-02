@@ -2336,7 +2336,7 @@ export class StoryWorkspaceService {
     storyId: string;
     pullRequestNumber: number;
     pullRequestUrl: string;
-    branch: string;
+    branch: string | null;
   }) {
     const complete = await this.db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as FacilityDb;
@@ -2346,9 +2346,10 @@ export class StoryWorkspaceService {
       const story = await scopedStory(tx, input.orgId, input.projectId, input.storyId);
       const complete = !isGithubIssueStory(story);
       if (
-        story.pullRequestNumber !== null &&
-        (story.pullRequestNumber !== input.pullRequestNumber ||
-          (story.branch !== null && story.branch !== input.branch))
+        (input.branch === null && story.pullRequestNumber === null) ||
+        (story.pullRequestNumber !== null &&
+          (story.pullRequestNumber !== input.pullRequestNumber ||
+            (story.branch !== null && story.branch !== input.branch)))
       ) {
         throw new StoryServiceError(
           "pull_request_mismatch",

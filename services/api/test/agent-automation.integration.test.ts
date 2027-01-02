@@ -27,7 +27,9 @@ import { AgentCatalogService, type AgentCatalogSource } from "../src/agents/cata
 import { GithubAgentTriggerService } from "../src/agents/github-triggers.js";
 import { AgentScheduler } from "../src/agents/scheduler.js";
 import type { GithubClientFactory } from "../src/github/client.js";
+import { GithubMirrorService } from "../src/github/mirror.js";
 import { registerGithubWebhookWorker } from "../src/github/webhook-worker.js";
+import { ProjectBacklogService } from "../src/stories/backlog.js";
 import { StoryWorkspaceService } from "../src/stories/service.js";
 import { FakeWorkspaceRuntime } from "../src/workspaces/fake.js";
 import type {
@@ -771,7 +773,7 @@ describe("agent automations use persistent story workspaces", async () => {
           number,
           title: `Pull request ${number}`,
           html_url: `https://github.com/acme/app/pull/${number}`,
-          head: { ref: branch },
+          head: { ref: branch, repo: { full_name: `acme/app-${suffix}` } },
           merged: false,
         },
         sender: { type: "User", login: "contributor" },
@@ -813,6 +815,119 @@ describe("agent automations use persistent story workspaces", async () => {
     }
   });
 
+  it("keeps fork pull requests and later mirror events separate from local branch work", async () => {
+    const repository = { id: 11, full_name: `acme/app-${suffix}` };
+    const branch = "release/candidate";
+    const inbound = new GithubAgentTriggerService(
+      db,
+      catalog,
+      storiesService,
+      projectManifests,
+      "facility-runner:test",
+      new GithubMirrorService(db, githubFactory, storiesService),
+      githubFactory,
+    );
+    const deliver = async (eventType: string, payload: Record<string, unknown>) => {
+      const id = randomUUID();
+      await db.insert(githubWebhookEvents).values({
+        id,
+        orgId,
+        projectId,
+        repositoryId,
+        installationId: installationRowId,
+        eventType,
+        payload: { repository, ...payload },
+        verified: true,
+      });
+      return { id, result: await inbound.handleInbound(id) };
+    };
+    const workflow = (head_repository: unknown) => ({
+      action: "completed",
+      workflow_run: { head_branch: branch, head_repository, pull_requests: [] },
+    });
+    await deliver("workflow_run", workflow(repository));
+    const find = async (externalId: string) =>
+      (
+        await db
+          .select()
+          .from(stories)
+          .where(and(eq(stories.repositoryId, repositoryId), eq(stories.externalId, externalId)))
+      )[0];
+    const local = await find(`branch:${branch}`);
+    if (!local) throw new Error("expected a local branch story");
+    const fork = { id: 22, full_name: "contributor/app" };
+    const pull = (number: number, repo: typeof repository) => ({
+      number,
+      title: "Review changes",
+      html_url: `https://github.com/${repository.full_name}/pull/${number}`,
+      head: { ref: branch, sha: "e".repeat(40), repo },
+      base: { ref: "main" },
+    });
+    const external = await deliver("pull_request", {
+      action: "opened",
+      pull_request: pull(811, fork),
+    });
+    expect(external.result.queued).toBe(1);
+    expect(await find(local.externalId)).toMatchObject({ pullRequestNumber: null });
+    expect(await find("pull-request:811")).toMatchObject({ pullRequestNumber: 811, branch: null });
+    expect((await inbound.handleInbound(external.id)).queued).toBe(0);
+    expect(await find("pull-request:811")).toMatchObject({ branch: null });
+    const merged = await deliver("pull_request", {
+      action: "closed",
+      pull_request: { ...pull(811, fork), state: "closed", merged: true },
+    });
+    expect(merged.result.merged).toBe(1);
+    expect(await find("pull-request:811")).toMatchObject({ status: "done", branch: null });
+    expect((await deliver("workflow_run", workflow(fork))).result.queued).toBe(0);
+    expect((await deliver("workflow_run", workflow(null))).result.queued).toBe(0);
+    expect(
+      await db.select().from(storyMessages).where(eq(storyMessages.storyId, local.id)),
+    ).toHaveLength(1);
+    expect(
+      (await new ProjectBacklogService(db).getStory(orgId, projectId, local.id))?.pullRequest,
+    ).toBeNull();
+
+    await deliver("pull_request", { action: "opened", pull_request: pull(812, repository) });
+    expect(await find(local.externalId)).toMatchObject({ pullRequestNumber: 812 });
+    expect(
+      await db.select().from(storyMessages).where(eq(storyMessages.storyId, local.id)),
+    ).toHaveLength(2);
+  });
+
+  it("does not infer local work from a foreign or unknown CI branch or a merged fork", async () => {
+    const repository = { id: 11, full_name: `acme/app-${suffix}` };
+    const branch = "release/test";
+    const fork = { id: 22, full_name: "contributor/app" };
+    const handle = (eventType: string, payload: Record<string, unknown>) =>
+      github.handle({ id: randomUUID(), orgId, eventType, payload: { repository, ...payload } });
+    for (const head_repository of [fork, null]) {
+      const result = await handle("workflow_run", {
+        action: "completed",
+        workflow_run: { head_branch: branch, head_repository },
+      });
+      expect(result.queued).toBe(0);
+    }
+    await handle("workflow_run", {
+      action: "completed",
+      workflow_run: { head_branch: branch, head_repository: repository },
+    });
+    const merged = await handle("pull_request", {
+      action: "closed",
+      pull_request: { number: 821, merged: true, head: { ref: branch, repo: fork } },
+    });
+    expect(merged.merged).toBe(0);
+    await handle("check_suite", {
+      check_suite: { head_branch: branch, pull_requests: [{ number: 822 }] },
+    });
+    const [story] = await db
+      .select()
+      .from(stories)
+      .where(
+        and(eq(stories.repositoryId, repositoryId), eq(stories.externalId, `branch:${branch}`)),
+      );
+    expect(story).toMatchObject({ pullRequestNumber: null });
+  });
+
   it("reuses an issue workspace for its pull request without completing or suspending it on merge", async () => {
     const builderAgent = agents.find((agent) => agent.name === "builder");
     if (!builderAgent) throw new Error("expected builder agent");
@@ -842,7 +957,7 @@ describe("agent automations use persistent story workspaces", async () => {
           number: 91,
           title: "Review this change",
           html_url: "https://github.com/acme/app/pull/91",
-          head: { ref: "feature/review-me" },
+          head: { ref: "feature/review-me", repo: { full_name: `acme/app-${suffix}` } },
           merged: false,
         },
         sender: { type: "User", login: "contributor" },
