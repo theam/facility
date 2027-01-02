@@ -50,6 +50,18 @@ as the source of the branch. A fork PR can still trigger a review in its own sto
 no PR number and no verified local branch do not start a turn. Existing PR links are preserved
 on upgrade. The next GitHub sync fills in the source repository for older mirror entries.
 
+Facility checks the sender's repository permission for `issues` and `issue_comment` events only.
+The default `pr-reviewer` also has a `pull_request` trigger. When it is enabled and the GitHub App
+delivers pull request events, a pull request from a fork can start a turn with the project's full
+capability without that check. To stop these automatic reviews, remove the `type: github` entry
+from `.agents/pr-reviewer.md` on the primary repository branch that supplies the
+[agent catalog](../concepts/agents-as-code.md). This also stops them for pull requests from the
+same repository. The `manual`, `mcp`, and `ui` triggers remain, and removing the entry does not
+cancel turns already queued from GitHub. The edit also creates a new Reviewer version: with the
+delivery review cycle on, stories whose approved plan names the earlier version need a new plan
+approval before their next review, including cycles in progress. Review every other
+[GitHub trigger](webhooks.md#supported-events-and-triggers) in the catalog as well.
+
 Preview traffic uses a registered site separate from control-plane origins. One-time handoffs and
 host-only preview cookies prevent untrusted application JavaScript from inheriting the Facility web
 session. HTTP and WebSocket requests are authorized continuously rather than only when a preview
